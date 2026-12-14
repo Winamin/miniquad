@@ -4,6 +4,7 @@ use super::{VulkanContext, DEPTH_FORMAT, MAX_FRAMES_IN_FLIGHT};
 use crate::graphics::*;
 use ash::vk;
 use ash::vk::Handle;
+use smallvec::SmallVec;
 use std::{convert::TryFrom, ptr};
 
 impl VulkanContext {
@@ -92,8 +93,16 @@ impl VulkanContext {
     where
         F: FnOnce(&VulkanContext, vk::CommandBuffer),
     {
-        self.drain_submissions();
         self.flush_recording();
+        self.submit_immediate(f);
+        self.release_frame_resources();
+    }
+
+    pub(super) fn submit_immediate<F>(&mut self, f: F)
+    where
+        F: FnOnce(&VulkanContext, vk::CommandBuffer),
+    {
+        self.drain_submissions();
         unsafe {
             let allocate_info = vk::CommandBufferAllocateInfo::builder()
                 .command_buffer_count(1)
@@ -132,7 +141,6 @@ impl VulkanContext {
             self.device
                 .free_command_buffers(self.command_pool, &[command_buffer]);
         }
-        self.release_frame_resources();
     }
 
     /// Submit pending draws before a synchronous transfer reads their output.
@@ -145,11 +153,11 @@ impl VulkanContext {
         self.close_pass();
         self.flush_draw_commands();
         let command_buffer = self.command_buffers[image_index];
+        let command_buffers = self.finish_frame_commands(command_buffer);
         unsafe {
             self.device
                 .end_command_buffer(command_buffer)
                 .expect("Failed to end the command buffer");
-            let command_buffers = [command_buffer];
             let wait_semaphores = [self.frame_wait];
             let wait_mask = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
             let wait_count = usize::from(self.frame_wait_pending);
@@ -180,8 +188,75 @@ impl VulkanContext {
         self.frame_submitted = false;
     }
 
+    pub(crate) fn copy_render_texture_in_frame(&mut self, src: usize, dst: usize) -> bool {
+        if src == dst || !self.frame_active || !self.recording || self.frame_submitted {
+            return false;
+        }
+        let Some(image_index) = self.acquired_image else {
+            return false;
+        };
+        let source = &self.textures[src];
+        let destination = &self.textures[dst];
+        if source.layout == vk::ImageLayout::UNDEFINED
+            || source.access != TextureAccess::RenderTarget
+            || destination.access != TextureAccess::RenderTarget
+            || source.mip_levels != 1
+            || destination.mip_levels != 1
+        {
+            return false;
+        }
+        let (src_image, dst_image) = (source.image, destination.image);
+        let (width, height) = (source.width, source.height);
+
+        self.close_pass();
+        self.transition_sampled_textures();
+        self.transition_pass_texture(src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        self.transition_pass_texture(dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        self.flush_draw_commands();
+
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let region = vk::ImageCopy {
+            src_subresource: layers,
+            src_offset: vk::Offset3D::default(),
+            dst_subresource: layers,
+            dst_offset: vk::Offset3D::default(),
+            extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+        };
+        unsafe {
+            self.device.cmd_copy_image(
+                self.command_buffers[image_index],
+                src_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        self.transition_pass_texture(src, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        self.transition_pass_texture(dst, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        self.cmd_dirty = true;
+        true
+    }
+
     // The caller waits for this slot's GPU work before reusing its storage.
     fn reset_frame_storage(&mut self) {
+        self.quad_epoch = self.quad_epoch.wrapping_add(1);
+        self.quad_constants.clear();
+        self.direct_quad_descriptors.invalidate();
+        self.direct_quad_textures.clear();
+        self.direct_quad_previous = None;
+        if let Some(ring) = &mut self.quad_ring {
+            ring.reclaim(self.current_frame);
+        }
         self.free_allocated_sets();
         let uniform = &mut self.uniform_arenas[self.current_frame];
         let stream = &mut self.stream_arenas[self.current_frame];
@@ -195,12 +270,14 @@ impl VulkanContext {
         stream.offset = 0;
     }
 
-    fn restart_command_buffer(&self, command_buffer: vk::CommandBuffer) {
+    pub(super) fn restart_command_buffer(&self, command_buffer: vk::CommandBuffer) {
         unsafe {
             self.device
                 .reset_command_buffer(
                     command_buffer,
-                    vk::CommandBufferResetFlags::RELEASE_RESOURCES,
+                    // Keep command storage across frames instead of returning
+                    // it to the pool each time this buffer is recorded again.
+                    vk::CommandBufferResetFlags::empty(),
                 )
                 .expect("Failed to reset the command buffer");
             let begin_info = vk::CommandBufferBeginInfo::builder()
@@ -215,15 +292,13 @@ impl VulkanContext {
         #[cfg(feature = "tracy")]
         let _span =
             crate::tracy::span_with_callstack(crate::tracy::span_location!("Vulkan::begin_frame"));
-        let mut prepared = if let Some(worker) = &mut self.submission {
-            let (image, recreate) = worker
-                .wait_prepared()
-                .expect("Failed to submit or acquire the next frame");
-            self.presentation_needs_recreate |= recreate;
-            image
-        } else {
-            None
-        };
+        let (mut prepared, recreate) = self
+            .submission
+            .as_mut()
+            .expect("Vulkan submission worker is stopped")
+            .wait_prepared()
+            .expect("Failed to submit or acquire the next frame");
+        self.presentation_needs_recreate |= recreate;
         unsafe {
             let fence = self.in_flight[self.current_frame];
             let wait_start = std::time::Instant::now();
@@ -351,6 +426,19 @@ impl VulkanContext {
                     *command_buffer,
                     vk::CommandBufferResetFlags::RELEASE_RESOURCES,
                 );
+            }
+            if std::mem::take(&mut self.quad_upload_recording) {
+                self.device
+                    .reset_command_buffer(
+                        self.quad_upload_commands[self.current_frame],
+                        vk::CommandBufferResetFlags::RELEASE_RESOURCES,
+                    )
+                    .expect("Failed to discard the quad upload command buffer");
+            }
+            if let Some(ring) = &mut self.quad_ring {
+                for slot in 0..MAX_FRAMES_IN_FLIGHT {
+                    ring.reclaim(slot);
+                }
             }
             let info = vk::CommandBufferAllocateInfo::builder()
                 .command_pool(self.command_pool)
@@ -802,11 +890,11 @@ impl VulkanContext {
         self.flush_draw_commands();
         let slot = self.acquired_image.take().unwrap();
         let command_buffer = self.command_buffers[slot];
+        let command_buffers = self.finish_frame_commands(command_buffer);
         unsafe {
             self.device
                 .end_command_buffer(command_buffer)
                 .expect("Failed to end the offscreen command buffer");
-            let command_buffers = [command_buffer];
             let submit = vk::SubmitInfo::builder().command_buffers(&command_buffers);
             self.device
                 .queue_submit(self.graphics_queue, &[submit.build()], self.in_flight[slot])
@@ -867,11 +955,43 @@ impl VulkanContext {
         ) = match pass {
             None => {
                 self.transition_swapchain_image();
+                let swapchain_view = self.swapchain_image_views[self.acquired_image.unwrap()];
+                let (color, resolve, depth) = if self.default_samples > 1 {
+                    let (color, depth) = self.default_multisample[self.current_frame];
+                    // A default target can be reopened after a flush or an
+                    // offscreen pass. Preserve its samples and order prior
+                    // attachment writes before the next load/resolve.
+                    let command = self.command_buffers[self.acquired_image.unwrap()];
+                    for (index, aspect) in [
+                        (color, vk::ImageAspectFlags::COLOR),
+                        (depth, vk::ImageAspectFlags::DEPTH),
+                    ] {
+                        let texture = &self.textures[index];
+                        let (src, dst, mut barrier) =
+                            image_barrier(texture.image, aspect, texture.layout, texture.layout);
+                        if aspect == vk::ImageAspectFlags::DEPTH {
+                            barrier.dst_access_mask |=
+                                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ;
+                        }
+                        self.pass_image_barrier(command, src, dst, barrier);
+                    }
+                    (
+                        self.textures[color].view,
+                        swapchain_view,
+                        self.textures[depth].view,
+                    )
+                } else {
+                    (
+                        swapchain_view,
+                        vk::ImageView::null(),
+                        self.textures[self.default_depth.texture as usize].view,
+                    )
+                };
                 (
-                    vec![self.swapchain_image_views[self.acquired_image.unwrap()]],
-                    vec![vk::ImageView::null()],
-                    self.textures[self.default_depth.texture as usize].view,
-                    1,
+                    vec![color],
+                    vec![resolve],
+                    depth,
+                    self.default_samples,
                     self.swapchain_extent.width,
                     self.swapchain_extent.height,
                     vec![self.surface_format.format],
@@ -998,46 +1118,33 @@ impl VulkanContext {
                     .build()
             })
             .collect();
-        let has_depth = depth_view != vk::ImageView::null();
-        let depth_attachments = [vk::RenderingAttachmentInfo::builder()
-            .image_view(depth_view)
-            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            .load_op(depth_load_op)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(vk::ClearValue {
-                depth_stencil: clear_depth,
-            })
-            .build()];
+        let depth_attachment = self.cur_depth_format.map(|_| {
+            vk::RenderingAttachmentInfo::builder()
+                .image_view(depth_view)
+                .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .load_op(depth_load_op)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    depth_stencil: clear_depth,
+                })
+                .build()
+        });
 
         let area = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: vk::Extent2D { width, height },
         };
-        let rendering_info = vk::RenderingInfo {
-            render_area: area,
-            layer_count: 1,
-            color_attachment_count: color_attachments.len() as u32,
-            p_color_attachments: color_attachments.as_ptr(),
-            p_depth_attachment: if has_depth {
-                depth_attachments.as_ptr()
-            } else {
-                std::ptr::null()
-            },
-            p_stencil_attachment: std::ptr::null(),
-            ..Default::default()
-        };
-
         if self.recorder.enabled() {
-            self.recorder.begin(
-                area,
-                &color_attachments,
-                if has_depth {
-                    Some(depth_attachments[0])
-                } else {
-                    None
-                },
-            );
+            self.recorder
+                .begin(area, color_attachments, depth_attachment);
         } else {
+            let mut rendering_info = vk::RenderingInfo::builder()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(&color_attachments);
+            if let Some(depth) = &depth_attachment {
+                rendering_info = rendering_info.depth_attachment(depth);
+            }
             unsafe {
                 self.device.cmd_begin_rendering(
                     self.command_buffers[self.acquired_image.unwrap()],
@@ -1061,11 +1168,14 @@ impl VulkanContext {
     }
 
     fn close_pass(&mut self) {
+        self.direct_quad_previous = None;
         if !self.pass_open {
             return;
         }
         if self.recorder.enabled() {
             self.recorder.batch(
+                &self.device,
+                self.current_frame,
                 &self.cur_color_formats,
                 self.cur_depth_format,
                 self.cur_samples,
@@ -1088,6 +1198,8 @@ impl VulkanContext {
         if self.recorder.enabled() && self.frame_active {
             if self.pass_open {
                 self.recorder.batch(
+                    &self.device,
+                    self.current_frame,
                     &self.cur_color_formats,
                     self.cur_depth_format,
                     self.cur_samples,
@@ -1209,6 +1321,8 @@ impl VulkanContext {
         self.cur_pipeline = Some(*pipeline);
         self.cur_params = self.pipelines[pipeline.0].params;
         self.pending.uniform_offset = None;
+        self.pending.vertex_storage = [None; 4];
+        self.pending.frame_uniform = None;
     }
 
     pub fn set_cull_face(&mut self, cull_face: CullFace) {
@@ -1251,31 +1365,34 @@ impl VulkanContext {
         };
     }
 
-    pub(crate) fn apply_bindings(&mut self, bindings: &backend::Bindings) {
+    pub(crate) fn apply_bindings(
+        &mut self,
+        vertex_buffers: &[BufferId],
+        index_buffer: BufferId,
+        images: &[backend::Texture],
+    ) {
         let pipeline = self
             .cur_pipeline
             .expect("apply_bindings without a bound pipeline");
         let shader = self.pipelines[pipeline.0].shader;
-        let images = self.shaders[shader].images.len();
+        let count = self.shaders[shader].images.len();
 
-        self.cur_vertex_buffers
-            .resize(bindings.vertex_buffers.len(), None);
-        for (slot, buffer) in bindings.vertex_buffers.iter().enumerate() {
+        self.cur_vertex_buffers.resize(vertex_buffers.len(), None);
+        for (slot, buffer) in vertex_buffers.iter().enumerate() {
             self.cur_vertex_buffers[slot] = Some(buffer.0);
         }
-        self.cur_index_buffer = Some(bindings.index_buffer.0);
+        self.cur_index_buffer = Some(index_buffer.0);
 
-        let sampled: Vec<usize> = bindings
-            .images
-            .iter()
-            .take(images)
-            .filter(|texture| texture.texture != 0)
-            .map(|texture| texture.texture as usize)
-            .collect();
-        self.pending.sampled.extend(sampled.iter().copied());
-        let needs_transition = sampled
-            .iter()
-            .any(|&index| self.textures[index].layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let mut needs_transition = false;
+        for texture in images.iter().take(count) {
+            if texture.texture == 0 {
+                continue;
+            }
+            let index = texture.texture as usize;
+            needs_transition |=
+                self.textures[index].layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            self.pending.sampled.push(index);
+        }
         if needs_transition && self.pass_open {
             let target = self.cur_target;
             let viewport = self.viewport;
@@ -1286,8 +1403,9 @@ impl VulkanContext {
             self.scissor = scissor;
         }
 
-        self.pending.images = vec![None; images];
-        for (slot, texture) in bindings.images.iter().take(images).enumerate() {
+        self.pending.images.clear();
+        self.pending.images.resize(count, None);
+        for (slot, texture) in images.iter().take(count).enumerate() {
             if texture.texture == 0 {
                 continue;
             }
@@ -1300,14 +1418,79 @@ impl VulkanContext {
         }
     }
 
+    /// Copy a draw's read-only vertex data into one contiguous stream allocation.
+    pub fn apply_vertex_storage<'a>(&mut self, sources: impl Iterator<Item = BufferSource<'a>>) {
+        assert!(self.frame_active, "Vertex storage requires an active frame");
+        let mut binding = vk::DescriptorBufferInfo::default();
+        for source in sources {
+            let BufferSource::Slice(arg) = source else {
+                panic!("Vertex storage requires data");
+            };
+            if arg.size == 0 {
+                continue;
+            }
+            let range = binding.range + arg.size as vk::DeviceSize;
+            assert!(range <= self.max_storage_range);
+            let first = binding.range == 0;
+            let alignment = if first { self.storage_alignment } else { 1 };
+            let (buffer, offset) = self.append_aligned_stream(arg.ptr.cast(), arg.size, alignment);
+            if first {
+                binding.offset = offset;
+            }
+            binding.buffer = buffer;
+            binding.range = range;
+        }
+        assert!(binding.range != 0);
+        self.pending.vertex_storage[0] = Some(binding);
+    }
+
+    fn finish_frame_commands(
+        &mut self,
+        render: vk::CommandBuffer,
+    ) -> SmallVec<[vk::CommandBuffer; 2]> {
+        let mut commands = SmallVec::new();
+        if std::mem::take(&mut self.quad_upload_recording) {
+            let upload = self.quad_upload_commands[self.current_frame];
+            let barriers = self.quad_ring.as_ref().unwrap().buffers.map(|buffer| {
+                vk::BufferMemoryBarrier::builder()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(buffer)
+                    .size(vk::WHOLE_SIZE)
+                    .build()
+            });
+            unsafe {
+                self.device.cmd_pipeline_barrier(
+                    upload,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::VERTEX_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &barriers,
+                    &[],
+                );
+                self.device
+                    .end_command_buffer(upload)
+                    .expect("Failed to end the quad upload command buffer");
+            }
+            commands.push(upload);
+        }
+        commands.push(render);
+        commands
+    }
+
     /// Move the textures the pass just sampled into `SHADER_READ_ONLY_OPTIMAL`.
     ///
     /// Recorded after `cmdEndRendering` because Vulkan rejects image barriers
     /// inside a dynamic rendering instance.
     fn transition_sampled_textures(&mut self) {
-        for index in std::mem::take(&mut self.pending.sampled) {
+        for position in 0..self.pending.sampled.len() {
+            let index = self.pending.sampled[position];
             self.transition_pass_texture(index, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         }
+        self.pending.sampled.clear();
     }
 
     fn transition_pass_texture(&mut self, index: usize, to: vk::ImageLayout) {
@@ -1381,7 +1564,7 @@ impl VulkanContext {
     /// The arena is a bump allocator: slices are aligned to what the device
     /// requires of a dynamic uniform offset and are all released when the frame
     /// ends.
-    fn allocate_uniforms(&mut self, size: vk::DeviceSize) -> vk::DeviceSize {
+    pub(super) fn allocate_uniforms(&mut self, size: vk::DeviceSize) -> vk::DeviceSize {
         let slot = self.current_frame;
         let alignment = self.uniform_arenas[slot].alignment;
         let offset = (self.uniform_arenas[slot].offset + alignment - 1) & !(alignment - 1);
@@ -1416,6 +1599,16 @@ impl VulkanContext {
     }
 
     pub fn draw(&mut self, base_element: i32, num_elements: i32, num_instances: i32) {
+        self.draw_with_vertex_offset(base_element, num_elements, num_instances, 0);
+    }
+
+    pub(super) fn draw_with_vertex_offset(
+        &mut self,
+        base_element: i32,
+        num_elements: i32,
+        num_instances: i32,
+        vertex_offset: i32,
+    ) {
         if num_elements == 0 || num_instances == 0 {
             return;
         }
@@ -1439,7 +1632,7 @@ impl VulkanContext {
         }
         let vk_pipeline = self.pipeline_for_current_target(pipeline, params);
         let uniforms_size = self.shaders[shader_index].uniforms_size;
-        let uniform_offset = if uniforms_size == 0 {
+        let uniform_offset = if uniforms_size == 0 || self.shaders[shader_index].quad_streams {
             None
         } else {
             let offset = match self.pending.uniform_offset {
@@ -1474,18 +1667,17 @@ impl VulkanContext {
             "Buffer has been deleted"
         );
         let index_type = index.index_type.expect("Unset index buffer type");
-        let (vertex_buffers, vertex_offsets) = self
-            .cur_vertex_buffers
-            .iter()
-            .map(|slot| {
-                let buffer = &self.buffers[slot.expect("Unbound vertex buffer")];
-                assert!(
-                    buffer.current_buffer != vk::Buffer::null(),
-                    "Buffer has been deleted"
-                );
-                (buffer.current_buffer, buffer.current_offset)
-            })
-            .unzip();
+        let mut vertex_buffers = SmallVec::<[vk::Buffer; 1]>::new();
+        let mut vertex_offsets = SmallVec::<[vk::DeviceSize; 1]>::new();
+        for slot in &self.cur_vertex_buffers {
+            let buffer = &self.buffers[slot.expect("Unbound vertex buffer")];
+            assert!(
+                buffer.current_buffer != vk::Buffer::null(),
+                "Buffer has been deleted"
+            );
+            vertex_buffers.push(buffer.current_buffer);
+            vertex_offsets.push(buffer.current_offset);
+        }
         let height = self.viewport.extent.height as f32;
         let target_size = self.cur_target.map_or(
             (self.swapchain_extent.width, self.swapchain_extent.height),
@@ -1521,13 +1713,29 @@ impl VulkanContext {
             pipeline: vk_pipeline,
             pipeline_layout: shader.pipeline_layout,
             descriptor_layout: shader.descriptor_set_layout,
-            uniform: (uniforms_size > 0).then(|| vk::DescriptorBufferInfo {
-                buffer: self.uniform_arenas[self.current_frame].buffer,
-                offset: 0,
-                range: uniforms_size,
-            }),
+            uniform: if shader.quad_streams {
+                Some(
+                    self.pending
+                        .frame_uniform
+                        .expect("Quad shader requires frame constants"),
+                )
+            } else {
+                (uniforms_size > 0).then(|| vk::DescriptorBufferInfo {
+                    buffer: self.uniform_arenas[self.current_frame].buffer,
+                    offset: 0,
+                    range: uniforms_size,
+                })
+            },
             uniform_offset: uniform_offset
                 .map(|offset| u32::try_from(offset).expect("Uniform offset exceeds u32")),
+            vertex_storage: std::array::from_fn(|i| {
+                (i < shader.vertex_storage_count).then(|| {
+                    self.pending.vertex_storage[i].expect("Shader requires vertex storage")
+                })
+            }),
+            texture_layout: shader.texture_set_layout,
+            quad_streams: shader.quad_streams,
+            vertex_offset,
             images: (0..shader.images.len())
                 .map(|slot| self.pending.images[slot].unwrap_or(dummy_info))
                 .collect(),
@@ -1558,16 +1766,53 @@ impl VulkanContext {
         if self.recorder.enabled() {
             self.recorder.draws.push(draw);
         } else {
-            let set = self.allocate_descriptor_set(draw.descriptor_layout);
-            draw.update_descriptors(&self.device, set);
-            draw.record(
+            let set = if draw.quad_streams && self.direct_quad_descriptors.matches(&draw) {
+                self.direct_quad_descriptors.set
+            } else {
+                let set = self.allocate_descriptor_set(draw.descriptor_layout);
+                draw.update_descriptors(&self.device, set);
+                if draw.quad_streams {
+                    self.direct_quad_descriptors.remember(&draw, set);
+                }
+                set
+            };
+            let textures = if draw.quad_streams {
+                let cached = self
+                    .direct_quad_textures
+                    .iter()
+                    .find(|entry| entry.matches(&draw))
+                    .map(|entry| entry.set);
+                Some(cached.unwrap_or_else(|| {
+                    let set = self.allocate_descriptor_set(draw.texture_layout);
+                    draw.update_texture_descriptors(&self.device, set);
+                    self.direct_quad_textures
+                        .push(super::recording::TextureDescriptors::new(&draw, set));
+                    set
+                }))
+            } else {
+                None
+            };
+            let previous = self
+                .direct_quad_previous
+                .as_ref()
+                .map(|(draw, set, textures)| (draw, *set, *textures));
+            draw.record_after(
                 &self.device,
                 self.command_buffers[self.acquired_image.unwrap()],
                 set,
+                textures,
+                previous,
             );
+            self.direct_quad_previous = if draw.quad_streams {
+                Some((draw, set, textures))
+            } else {
+                None
+            };
         }
         self.cmd_dirty = true;
         self.pending.uniform_offset = None;
+        self.pending.vertex_storage = [None; 4];
+        self.pending.frame_uniform = None;
     }
 
     pub fn commit_frame(&mut self) {}
@@ -1619,9 +1864,10 @@ impl VulkanContext {
                 .expect("Failed to end the command buffer");
         }
 
+        let command_buffers = self.finish_frame_commands(command_buffer);
         let submission = super::submission::FrameSubmission {
             slot: self.current_frame,
-            command_buffer,
+            command_buffers,
             wait: self.frame_wait_pending.then_some(self.frame_wait),
             signal: self.render_finished[image_index],
             fence: self.in_flight[self.current_frame],
@@ -1629,28 +1875,15 @@ impl VulkanContext {
             image_index: image_index as u32,
             // begin_frame waited on this slot's fence, which also retires any
             // older submission that used the next round-robin semaphore.
-            next_acquire: self
-                .submission
-                .as_ref()
-                // With fewer images, the next semaphore can still be used by
-                // the other frame slot. Keep the drained acquisition path.
-                .filter(|worker| {
-                    worker.preacquire_enabled() && self.image_available.len() > MAX_FRAMES_IN_FLIGHT
-                })
-                .map(|_| self.image_available[self.acquire_slot]),
+            // With fewer images, the next semaphore may still belong to the
+            // other frame slot; retain the drained acquisition path in that case.
+            next_acquire: (self.image_available.len() > MAX_FRAMES_IN_FLIGHT)
+                .then(|| self.image_available[self.acquire_slot]),
         };
-        if let Some(worker) = &mut self.submission {
-            worker.submit(submission);
-        } else {
-            self.presentation_needs_recreate |= submission
-                .execute(
-                    &self.device,
-                    &self.swapchain_loader,
-                    self.graphics_queue,
-                    |_| {},
-                )
-                .expect("Failed to submit or present the frame");
-        }
+        self.submission
+            .as_mut()
+            .expect("Vulkan submission worker is stopped")
+            .submit(submission);
         self.presentation_needs_recreate |= self.swapchain_suboptimal;
         self.swapchain_suboptimal = false;
         self.swapchain_image_layouts[image_index] = vk::ImageLayout::PRESENT_SRC_KHR;

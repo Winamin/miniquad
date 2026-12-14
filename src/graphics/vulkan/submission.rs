@@ -15,8 +15,9 @@
 //! the queue or swapchain, so it can overlap the current host present call.
 
 use ash::{extensions::khr::Swapchain, vk, Device};
+use smallvec::SmallVec;
 use std::{
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
 };
 
@@ -38,9 +39,30 @@ enum SubmissionEvent {
     Completed(usize, PresentResult),
 }
 
+enum SubmissionRequest {
+    Frame(FrameSubmission),
+    CpuResult(Box<dyn FnOnce() + Send>),
+    Shutdown,
+}
+
+/// CPU results use the same independent owner as queue submission. The
+/// callback may reorder owned CPU data, but must never call rendering APIs.
+#[derive(Clone)]
+pub struct CpuSubmission {
+    requests: Sender<SubmissionRequest>,
+}
+
+impl CpuSubmission {
+    pub fn submit(&self, result: impl FnOnce() + Send + 'static) {
+        self.requests
+            .send(SubmissionRequest::CpuResult(Box::new(result)))
+            .expect("Vulkan submission thread stopped");
+    }
+}
+
 pub(super) struct FrameSubmission {
     pub slot: usize,
-    pub command_buffer: vk::CommandBuffer,
+    pub command_buffers: SmallVec<[vk::CommandBuffer; 2]>,
     pub wait: Option<vk::Semaphore>,
     pub signal: vk::Semaphore,
     pub fence: vk::Fence,
@@ -65,13 +87,12 @@ impl FrameSubmission {
         let _span = crate::tracy::span_with_callstack(crate::tracy::span_location!(
             "Vulkan::submit_and_present"
         ));
-        let command_buffers = [self.command_buffer];
         let wait_semaphores = [self.wait.unwrap_or_default()];
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
         let wait_count = usize::from(self.wait.is_some());
         let signal_semaphores = [self.signal];
         let submit = vk::SubmitInfo::builder()
-            .command_buffers(&command_buffers)
+            .command_buffers(&self.command_buffers)
             .wait_semaphores(&wait_semaphores[..wait_count])
             .wait_dst_stage_mask(&wait_stages[..wait_count])
             .signal_semaphores(&signal_semaphores);
@@ -134,34 +155,21 @@ impl FrameSubmission {
 }
 
 pub(super) struct SubmissionWorker {
-    requests: Option<SyncSender<FrameSubmission>>,
+    requests: Option<Sender<SubmissionRequest>>,
     completed: Receiver<SubmissionEvent>,
     pending: [bool; MAX_FRAMES_IN_FLIGHT],
-    preacquire: bool,
     acquiring: bool,
     prepared: Option<PreparedImage>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl SubmissionWorker {
-    pub fn new(device: &Device, swapchain: &Swapchain, queue: vk::Queue) -> Option<Self> {
-        if !super::env_enabled("PRPR_VULKAN_SUBMIT_THREAD") {
-            return None;
-        }
+    pub fn new(device: &Device, swapchain: &Swapchain, queue: vk::Queue) -> Self {
         let device = device.clone();
         let swapchain = swapchain.clone();
-        let mut worker =
-            Self::spawn(move |frame, prepared| frame.execute(&device, &swapchain, queue, prepared));
-        worker.preacquire = super::env_enabled("PRPR_VULKAN_PREACQUIRE");
-        Some(worker)
-    }
-
-    fn spawn(
-        mut execute: impl FnMut(FrameSubmission, &mut dyn FnMut(AcquireResult)) -> PresentResult
-            + Send
-            + 'static,
-    ) -> Self {
-        let (requests, receiver) = mpsc::sync_channel::<FrameSubmission>(MAX_FRAMES_IN_FLIGHT);
+        // Frame slots bound GPU requests; CPU helpers are bounded by their
+        // worker leases. Avoid blocking a producer behind a present host call.
+        let (requests, receiver) = mpsc::channel::<SubmissionRequest>();
         let (completed, completion_receiver) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("vulkan-submit".into())
@@ -176,9 +184,16 @@ impl SubmissionWorker {
                         );
                         receiver.recv()
                     };
-                    let Ok(frame) = received else { break };
+                    let frame = match received {
+                        Ok(SubmissionRequest::Frame(frame)) => frame,
+                        Ok(SubmissionRequest::CpuResult(result)) => {
+                            result();
+                            continue;
+                        }
+                        Ok(SubmissionRequest::Shutdown) | Err(_) => break,
+                    };
                     let slot = frame.slot;
-                    let result = execute(frame, &mut |result| {
+                    let result = frame.execute(&device, &swapchain, queue, |result| {
                         let _ = completed.send(SubmissionEvent::Prepared(result));
                     });
                     // The context may be unwinding; shutdown still consumes all
@@ -191,15 +206,16 @@ impl SubmissionWorker {
             requests: Some(requests),
             completed: completion_receiver,
             pending: [false; MAX_FRAMES_IN_FLIGHT],
-            preacquire: true,
             acquiring: false,
             prepared: None,
             thread: Some(thread),
         }
     }
 
-    pub fn preacquire_enabled(&self) -> bool {
-        self.preacquire
+    pub fn cpu_submission(&self) -> CpuSubmission {
+        CpuSubmission {
+            requests: self.requests.as_ref().unwrap().clone(),
+        }
     }
 
     pub fn submit(&mut self, frame: FrameSubmission) {
@@ -222,7 +238,7 @@ impl SubmissionWorker {
         self.requests
             .as_ref()
             .unwrap()
-            .send(frame)
+            .send(SubmissionRequest::Frame(frame))
             .expect("Vulkan submission thread stopped");
         self.pending[slot] = true;
     }
@@ -270,12 +286,6 @@ impl SubmissionWorker {
         Ok((self.prepared.take(), recreate))
     }
 
-    /// Called after draining, before replacing swapchain/semaphore handles.
-    pub fn discard_prepared(&mut self) {
-        assert!(!self.acquiring);
-        self.prepared = None;
-    }
-
     pub fn wait_slot(&mut self, slot: usize) -> PresentResult {
         #[cfg(feature = "tracy")]
         let _span = crate::tracy::span(crate::tracy::span_location!(
@@ -302,9 +312,11 @@ impl SubmissionWorker {
 
 impl Drop for SubmissionWorker {
     fn drop(&mut self) {
-        // Closing the request channel wakes an idle worker and lets an active
-        // worker finish before the Vulkan context destroys its device.
-        self.requests.take();
+        // Explicitly stop even if a CPU assistance handle still owns a sender.
+        // Requests already queued remain ordered before shutdown.
+        if let Some(requests) = self.requests.take() {
+            let _ = requests.send(SubmissionRequest::Shutdown);
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

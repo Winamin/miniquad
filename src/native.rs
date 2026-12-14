@@ -15,6 +15,8 @@ pub(crate) struct NativeDisplayData {
         any(windows, all(target_os = "linux", not(target_env = "ohos")))
     ))]
     pub vulkan_window: Option<vulkan::VulkanWindow>,
+    pub vulkan_sample_count: u32,
+    pub vulkan_swap_interval: Option<i32>,
     pub screen_width: i32,
     pub screen_height: i32,
     pub screen_position: (u32, u32),
@@ -58,6 +60,8 @@ impl NativeDisplayData {
                 any(windows, all(target_os = "linux", not(target_env = "ohos")))
             ))]
             vulkan_window: None,
+            vulkan_sample_count: 1,
+            vulkan_swap_interval: None,
             screen_width,
             screen_height,
             screen_position: (0, 0),

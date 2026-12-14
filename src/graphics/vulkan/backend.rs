@@ -52,12 +52,6 @@ impl IndexType {
     }
 }
 
-pub(crate) struct Bindings {
-    pub vertex_buffers: Vec<BufferId>,
-    pub index_buffer: BufferId,
-    pub images: Vec<Texture>,
-}
-
 /// Vulkan implementation of miniquad 0.4's rendering interface.
 /// Construct with `window::new_rendering_backend` after selecting Vulkan in `Conf`.
 pub struct VulkanBackend {
@@ -68,11 +62,23 @@ pub struct VulkanBackend {
     buffers: Vec<usize>,
     wrap_y: Vec<TextureWrap>,
     passes: Vec<Vec<TextureId>>,
+    binding_images: Vec<Texture>,
 }
 
 impl VulkanBackend {
     pub fn new(display: RawDisplayHandle, window: RawWindowHandle, size: (u32, u32)) -> Self {
-        let context = VulkanContext::new(display, window, size);
+        Self::new_with_settings(display, window, size, 1, None)
+    }
+
+    pub fn new_with_settings(
+        display: RawDisplayHandle,
+        window: RawWindowHandle,
+        size: (u32, u32),
+        samples: u32,
+        swap_interval: Option<i32>,
+    ) -> Self {
+        let context =
+            VulkanContext::new_with_settings(display, window, size, samples, swap_interval);
         let textures = vec![None; context.textures.len()];
         let wrap_y = vec![TextureWrap::Clamp; textures.len()];
         Self {
@@ -81,6 +87,7 @@ impl VulkanBackend {
             textures,
             buffers: Vec::new(),
             passes: Vec::new(),
+            binding_images: Vec::new(),
         }
     }
 
@@ -219,6 +226,26 @@ impl RenderingBackend for VulkanBackend {
 
     fn texture_params(&self, texture: TextureId) -> TextureParams {
         self.textures[self.texture_index(texture)].unwrap()
+    }
+    fn try_copy_render_texture_in_frame(&mut self, src: TextureId, dst: TextureId) -> bool {
+        let src_index = self.texture_index(src);
+        let dst_index = self.texture_index(dst);
+        if src_index == dst_index {
+            return false;
+        }
+        let source = self.textures[src_index].unwrap();
+        let destination = self.textures[dst_index].unwrap();
+        if source.sample_count != 1
+            || destination.sample_count != 1
+            || (source.width, source.height, source.format)
+                != (destination.width, destination.height, destination.format)
+            || source.format != TextureFormat::RGBA8
+        {
+            return false;
+        }
+        self.context
+            .get_mut()
+            .copy_render_texture_in_frame(src_index, dst_index)
     }
     unsafe fn texture_raw_id(&self, texture: TextureId) -> RawId {
         RawId::Vulkan(
@@ -475,12 +502,17 @@ impl RenderingBackend for VulkanBackend {
             ctx.device.destroy_shader_module(module.fragment, None);
             ctx.device
                 .destroy_descriptor_set_layout(module.descriptor_set_layout, None);
+            if module.texture_set_layout != vk::DescriptorSetLayout::null() {
+                ctx.device
+                    .destroy_descriptor_set_layout(module.texture_set_layout, None);
+            }
             ctx.device
                 .destroy_pipeline_layout(module.pipeline_layout, None);
         }
         module.vertex = vk::ShaderModule::null();
         module.fragment = vk::ShaderModule::null();
         module.descriptor_set_layout = vk::DescriptorSetLayout::null();
+        module.texture_set_layout = vk::DescriptorSetLayout::null();
         module.pipeline_layout = vk::PipelineLayout::null();
         module.uniform_offsets = Vec::new();
         module.images = Vec::new();
@@ -490,7 +522,7 @@ impl RenderingBackend for VulkanBackend {
     fn new_buffer(
         &mut self,
         type_: BufferType,
-        _usage: BufferUsage,
+        usage: BufferUsage,
         source: BufferSource,
     ) -> BufferId {
         let (size, element, bytes) = match source {
@@ -506,10 +538,13 @@ impl RenderingBackend for VulkanBackend {
         } else {
             None
         };
-        let index =
-            self.context
-                .get_mut()
-                .new_buffer(type_, index_type, size, bytes.map(|b| b.as_ptr()));
+        let index = self.context.get_mut().new_buffer_with_usage(
+            type_,
+            index_type,
+            size,
+            bytes.map(|b| b.as_ptr()),
+            usage,
+        );
         self.buffers.resize(self.buffers.len().max(index.0 + 1), 0);
         self.buffers[index.0] = size;
         index
@@ -542,12 +577,15 @@ impl RenderingBackend for VulkanBackend {
         indices: BufferId,
         images: &[TextureId],
     ) {
-        let bindings = Bindings {
-            vertex_buffers: vertices.to_vec(),
-            index_buffer: indices,
-            images: images.iter().map(|id| self.attachment(*id)).collect(),
-        };
-        self.context.get_mut().apply_bindings(&bindings);
+        let mut binding_images = std::mem::take(&mut self.binding_images);
+        binding_images.clear();
+        for image in images {
+            binding_images.push(self.attachment(*image));
+        }
+        self.context
+            .get_mut()
+            .apply_bindings(vertices, indices, &binding_images);
+        self.binding_images = binding_images;
     }
     fn apply_uniforms_from_bytes(&mut self, ptr: *const u8, size: usize) {
         unsafe { self.context.get_mut().apply_uniforms_from_bytes(ptr, size) };
