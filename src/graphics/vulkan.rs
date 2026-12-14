@@ -13,13 +13,17 @@ mod backend;
 mod frame;
 use backend::Texture;
 pub use backend::VulkanBackend;
+mod quad_ring;
+mod quad_stream;
 mod shader;
 pub use shader::{compile_glsl, translate_glsl};
 mod recording;
 mod resource;
 mod submission;
+pub use recording::IdleRecordingWorkers;
+pub use submission::CpuSubmission;
 
-pub use recording::CommandRecordingStats;
+pub use quad_stream::QuadFrame;
 pub use resource::*;
 
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
@@ -28,6 +32,22 @@ pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
 pub const UNIFORM_BINDING: u32 = 0;
 /// First descriptor binding available to the samplers a shader declares.
 pub const IMAGE_BINDING_BASE: u32 = 1;
+/// Binding for an optional read-only vertex storage buffer.
+pub const VERTEX_STORAGE_BINDING: u32 = IMAGE_BINDING_BASE + MAX_SHADERSTAGE_IMAGES as u32;
+/// Bindings for the two corner streams, UV stream and per-quad object stream.
+pub const QUAD_STORAGE_BINDINGS: [u32; 4] = [
+    VERTEX_STORAGE_BINDING,
+    VERTEX_STORAGE_BINDING + 1,
+    VERTEX_STORAGE_BINDING + 2,
+    VERTEX_STORAGE_BINDING + 3,
+];
+
+const STREAM_BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::VERTEX_BUFFER.as_raw()
+        | vk::BufferUsageFlags::INDEX_BUFFER.as_raw()
+        | vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_SRC.as_raw(),
+);
 
 /// Depth format used for every depth attachment the backend creates. `D16_UNORM`
 /// matches the `GL_UNSIGNED_SHORT` depth format of the OpenGL backend and the
@@ -46,6 +66,8 @@ pub(crate) struct PendingDescriptors {
     /// Slice of the frame's uniform arena holding the values written since the
     /// last draw call.
     pub uniform_offset: Option<vk::DeviceSize>,
+    pub vertex_storage: [Option<vk::DescriptorBufferInfo>; 4],
+    pub frame_uniform: Option<vk::DescriptorBufferInfo>,
 }
 
 impl PendingDescriptors {
@@ -53,6 +75,8 @@ impl PendingDescriptors {
         self.images.clear();
         self.sampled.clear();
         self.uniform_offset = None;
+        self.vertex_storage = [None; 4];
+        self.frame_uniform = None;
     }
 }
 
@@ -109,6 +133,8 @@ pub struct VulkanContext {
     pub max_texture_size: u32,
     /// `VkPhysicalDeviceLimits::minUniformBufferOffsetAlignment`.
     pub uniform_alignment: vk::DeviceSize,
+    storage_alignment: vk::DeviceSize,
+    max_storage_range: vk::DeviceSize,
     /// `VkPhysicalDeviceLimits::framebufferColorSampleCounts`; sample counts a
     /// colour attachment may use on this device.
     pub color_sample_counts: vk::SampleCountFlags,
@@ -140,6 +166,12 @@ pub struct VulkanContext {
     pub frame_wait_ns: u64,
 
     pub window_size: (u32, u32),
+    swap_interval: Option<i32>,
+    present_mode: vk::PresentModeKHR,
+    requested_samples: u32,
+    default_samples: u32,
+    /// One color/depth pair per frame slot, protected by that slot's fence.
+    default_multisample: Vec<(usize, usize)>,
     pub swapchain: vk::SwapchainKHR,
     pub swapchain_suboptimal: bool,
     pub surface_format: vk::SurfaceFormatKHR,
@@ -185,6 +217,19 @@ pub struct VulkanContext {
     pub uniform_arenas: Vec<UniformArena>,
     /// One stream arena per frame slot for vertex and index buffer updates.
     pub stream_arenas: Vec<StreamArena>,
+    quad_ring: Option<quad_ring::QuadStreamRing>,
+    quad_ring_attempted: bool,
+    quad_upload_commands: [vk::CommandBuffer; MAX_FRAMES_IN_FLIGHT],
+    quad_upload_recording: bool,
+    quad_epoch: u64,
+    quad_constants: Vec<quad_stream::FrameConstants>,
+    direct_quad_descriptors: recording::DescriptorCache,
+    direct_quad_textures: Vec<recording::TextureDescriptors>,
+    direct_quad_previous: Option<(
+        recording::RecordedDraw,
+        vk::DescriptorSet,
+        Option<vk::DescriptorSet>,
+    )>,
 
     pub current_frame: usize,
     pub acquire_slot: usize,
@@ -268,10 +313,39 @@ unsafe extern "system" fn debug_callback(
 }
 
 impl VulkanContext {
+    pub fn cpu_note_workers(&self) -> Option<(IdleRecordingWorkers, CpuSubmission)> {
+        Some((self.recorder.idle_workers()?, self.submission.as_ref()?.cpu_submission()))
+    }
+    /// The presentation mode selected for the current window swapchain.
+    pub fn present_mode(&self) -> vk::PresentModeKHR {
+        self.present_mode
+    }
+
+    pub fn surface_format_is_rgba8_unorm(&self) -> bool {
+        matches!(
+            self.surface_format.format,
+            vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+        )
+    }
+
     pub fn new(
         display: RawDisplayHandle,
         window: RawWindowHandle,
         window_size: (u32, u32),
+    ) -> VulkanContext {
+        Self::new_with_settings(display, window, window_size, 1, None)
+    }
+
+    pub fn default_sample_count(&self) -> u32 {
+        self.default_samples
+    }
+
+    pub fn new_with_settings(
+        display: RawDisplayHandle,
+        window: RawWindowHandle,
+        window_size: (u32, u32),
+        samples: u32,
+        swap_interval: Option<i32>,
     ) -> VulkanContext {
         unsafe {
             let entry = Entry::load().expect("Failed to load the Vulkan loader");
@@ -462,7 +536,13 @@ impl VulkanContext {
                 .expect("Failed to create the command pool");
 
             let descriptor_pools: Vec<vk::DescriptorPool> = (0..MAX_FRAMES_IN_FLIGHT)
-                .map(|_| create_descriptor_pool(&device))
+                .map(|_| {
+                    create_descriptor_pool(
+                        &device,
+                        1 << 16,
+                        vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET,
+                    )
+                })
                 .collect();
 
             // Synchronisation objects are created before `device` is moved into
@@ -484,9 +564,39 @@ impl VulkanContext {
                 .create_fence(&vk::FenceCreateInfo::default(), None)
                 .expect("Failed to create the readback fence");
 
-            let recorder = recording::CommandRecorder::new(&device, queue_family_index);
-            let submission =
-                submission::SubmissionWorker::new(&device, &swapchain_loader, graphics_queue);
+            use crate::native::thread_affinity::CpuAffinity;
+            let affinity = match CpuAffinity::current() {
+                Ok(affinity) => Some(affinity),
+                Err(error) => {
+                    crate::warn!("could not determine Vulkan CPU affinity: {}", error);
+                    None
+                }
+            };
+            let available = std::thread::available_parallelism().ok().map(usize::from);
+            let cpu_count = affinity.as_ref().map_or(0, CpuAffinity::cpu_count);
+            let recording_threads = if cpu_count == 0 {
+                available.unwrap_or(1)
+            } else if cfg!(target_os = "linux") {
+                // Linux's parallelism estimate also accounts for cgroup CPU quotas.
+                cpu_count.min(available.unwrap_or(cpu_count))
+            } else {
+                cpu_count
+            }
+            .max(1).min(num_cpus::get_physical().max(1));
+            let submit_cpu = affinity
+                .as_ref()
+                .and_then(|mask| mask.cpu_from_end(1).or_else(|| mask.cpu_from_end(0)));
+            let submission = Some(submission::SubmissionWorker::new(
+                &device,
+                &swapchain_loader,
+                graphics_queue,
+                submit_cpu,
+            ));
+            let recorder = recording::CommandRecorder::new(
+                &device,
+                queue_family_index,
+                recording_threads,
+            );
             let mut context = VulkanContext {
                 entry,
                 instance,
@@ -500,6 +610,8 @@ impl VulkanContext {
                 memory_properties,
                 max_texture_size,
                 uniform_alignment,
+                storage_alignment: properties.limits.min_storage_buffer_offset_alignment,
+                max_storage_range: properties.limits.max_storage_buffer_range.into(),
                 color_sample_counts,
                 device,
                 queue_family_index,
@@ -521,6 +633,11 @@ impl VulkanContext {
                 frame_wait_ns: 0,
 
                 window_size,
+                swap_interval,
+                present_mode: vk::PresentModeKHR::FIFO,
+                requested_samples: samples.max(1),
+                default_samples: 1,
+                default_multisample: Vec::new(),
                 swapchain: vk::SwapchainKHR::null(),
                 swapchain_suboptimal: false,
                 surface_format: vk::SurfaceFormatKHR::default(),
@@ -551,6 +668,15 @@ impl VulkanContext {
                 descriptor_pools,
                 uniform_arenas: Vec::new(),
                 stream_arenas: Vec::new(),
+                quad_ring: None,
+                quad_ring_attempted: false,
+                quad_upload_commands: [vk::CommandBuffer::null(); MAX_FRAMES_IN_FLIGHT],
+                quad_upload_recording: false,
+                quad_epoch: 0,
+                quad_constants: Vec::new(),
+                direct_quad_descriptors: recording::DescriptorCache::default(),
+                direct_quad_textures: Vec::new(),
+                direct_quad_previous: None,
 
                 current_frame: 0,
                 acquire_slot: 0,
@@ -598,10 +724,8 @@ impl VulkanContext {
     fn create_stream_arenas(&mut self) {
         const STREAM_ARENA_SIZE: vk::DeviceSize = 1 << 22;
         for _ in 0..MAX_FRAMES_IN_FLIGHT {
-            let (buffer, memory, mapped) = self.create_mapped_buffer(
-                STREAM_ARENA_SIZE,
-                vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER,
-            );
+            let (buffer, memory, mapped) =
+                self.create_mapped_buffer(STREAM_ARENA_SIZE, STREAM_BUFFER_USAGE);
             self.stream_arenas.push(StreamArena {
                 buffer,
                 memory,
@@ -661,6 +785,9 @@ impl VulkanContext {
             self.pass_open = false;
             self.frame_submitted = false;
             self.recorder.destroy(&self.device);
+            if let Some(ring) = self.quad_ring.take() {
+                ring.destroy(&self.device);
+            }
 
             self.passes.clear();
             for shader in self.shaders.drain(..) {
@@ -668,6 +795,10 @@ impl VulkanContext {
                 self.device.destroy_shader_module(shader.fragment, None);
                 self.device
                     .destroy_descriptor_set_layout(shader.descriptor_set_layout, None);
+                if shader.texture_set_layout != vk::DescriptorSetLayout::null() {
+                    self.device
+                        .destroy_descriptor_set_layout(shader.texture_set_layout, None);
+                }
                 self.device
                     .destroy_pipeline_layout(shader.pipeline_layout, None);
             }
@@ -704,6 +835,7 @@ impl VulkanContext {
                 self.device.free_memory(buffer.memory, None);
             }
             self.default_depth = Texture::empty();
+            self.default_multisample.clear();
             for index in 0..self.textures.len() {
                 self.destroy_texture(index);
             }
@@ -777,6 +909,11 @@ impl VulkanContext {
                 self.default_depth = Texture::empty();
                 self.delete_texture(depth);
             }
+            let attachments = std::mem::take(&mut self.default_multisample);
+            for (color, depth) in attachments {
+                self.delete_texture(color);
+                self.delete_texture(depth);
+            }
 
             let surface_capabilities = self
                 .surface_loader
@@ -803,11 +940,7 @@ impl VulkanContext {
                 .surface_loader
                 .get_physical_device_surface_present_modes(self.physical_device, self.surface)
                 .unwrap();
-            let present_mode = present_modes
-                .iter()
-                .cloned()
-                .find(|mode| *mode == vk::PresentModeKHR::MAILBOX)
-                .unwrap_or(vk::PresentModeKHR::FIFO);
+            let present_mode = choose_present_mode(&present_modes, self.swap_interval);
 
             let (width, height) = window_size;
             let requested_extent = vk::Extent2D {
@@ -865,6 +998,7 @@ impl VulkanContext {
                 .swapchain_loader
                 .create_swapchain(&swapchain_create_info, None)
                 .expect("Failed to create the swapchain");
+            self.present_mode = present_mode;
             if old_swapchain != vk::SwapchainKHR::null() {
                 self.swapchain_loader.destroy_swapchain(old_swapchain, None);
             }
@@ -927,25 +1061,7 @@ impl VulkanContext {
                 })
                 .collect();
 
-            // A depth attachment matching the swap chain, for `Camera2D::depth_enabled`.
-            self.default_depth = Texture {
-                texture: self.new_texture(
-                    None,
-                    TextureParams {
-                        width: self.swapchain_extent.width,
-                        height: self.swapchain_extent.height,
-                        format: TextureFormat::Depth,
-                        ..Default::default()
-                    },
-                    TextureAccess::RenderTarget,
-                ) as GLuint,
-                width: self.swapchain_extent.width,
-                height: self.swapchain_extent.height,
-                format: TextureFormat::Depth,
-                wrap: TextureWrap::Clamp,
-                filter: FilterMode::Linear,
-                mipmap_filter: MipmapFilterMode::None,
-            };
+            self.create_default_attachments();
         }
     }
 
@@ -1173,10 +1289,6 @@ impl VulkanContext {
         }
     }
 
-    pub fn command_recording_stats(&self) -> CommandRecordingStats {
-        self.recorder.stats()
-    }
-
     pub(crate) fn synchronize_resources(&mut self) {
         self.drain_submissions();
         self.flush_recording();
@@ -1221,17 +1333,48 @@ impl VulkanContext {
     }
 }
 
-pub(crate) fn cstr(name: &[u8]) -> &CStr {
-    CStr::from_bytes_with_nul(name).expect("Vulkan name must be nul-terminated")
+fn choose_present_mode(
+    supported: &[vk::PresentModeKHR],
+    swap_interval: Option<i32>,
+) -> vk::PresentModeKHR {
+    // An explicit zero requests presentation without a refresh wait. MAILBOX
+    // still synchronizes with the display even when rendering is unlimited.
+    if swap_interval == Some(0) && supported.contains(&vk::PresentModeKHR::IMMEDIATE) {
+        return vk::PresentModeKHR::IMMEDIATE;
+    }
+    // Preserve the existing default and use MAILBOX as the no-tearing fallback
+    // when a surface cannot present immediately. FIFO is always supported.
+    if swap_interval.map_or(true, |interval| interval == 0)
+        && supported.contains(&vk::PresentModeKHR::MAILBOX)
+    {
+        return vk::PresentModeKHR::MAILBOX;
+    }
+    vk::PresentModeKHR::FIFO
 }
 
-pub(super) fn env_enabled(name: &str) -> bool {
-    std::env::var(name).map_or(true, |value| {
-        !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off"
-        )
-    })
+#[cfg(test)]
+mod presentation_tests {
+    use super::{choose_present_mode, vk};
+
+    #[test]
+    fn swap_interval_controls_present_mode_with_supported_fallbacks() {
+        use vk::PresentModeKHR as Mode;
+        let all = [Mode::FIFO, Mode::MAILBOX, Mode::IMMEDIATE];
+        assert_eq!(choose_present_mode(&all, Some(0)), Mode::IMMEDIATE);
+        assert_eq!(choose_present_mode(&all, Some(1)), Mode::FIFO);
+        assert_eq!(choose_present_mode(&all, Some(2)), Mode::FIFO);
+        assert_eq!(choose_present_mode(&all, None), Mode::MAILBOX);
+        assert_eq!(
+            choose_present_mode(&[Mode::FIFO, Mode::MAILBOX], Some(0)),
+            Mode::MAILBOX
+        );
+        assert_eq!(choose_present_mode(&[Mode::FIFO], Some(0)), Mode::FIFO);
+        assert_eq!(choose_present_mode(&[Mode::FIFO], None), Mode::FIFO);
+    }
+}
+
+pub(crate) fn cstr(name: &[u8]) -> &CStr {
+    CStr::from_bytes_with_nul(name).expect("Vulkan name must be nul-terminated")
 }
 
 pub(crate) fn create_semaphore(device: &Device) -> vk::Semaphore {
@@ -1253,26 +1396,37 @@ pub(crate) fn create_fence(device: &Device) -> vk::Fence {
     }
 }
 
-pub(crate) fn create_descriptor_pool(device: &Device) -> vk::DescriptorPool {
-    // A set is allocated per draw call and the pool is reset once per frame, so
-    // the budget has to cover the busiest frame a scene can produce.
-    const MAX_SETS_PER_FRAME: u32 = 1 << 16;
+fn create_descriptor_pool(
+    device: &Device,
+    sets: u32,
+    flags: vk::DescriptorPoolCreateFlags,
+) -> vk::DescriptorPool {
     let sizes = [
         vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::UNIFORM_BUFFER,
+            descriptor_count: sets,
+        },
+        vk::DescriptorPoolSize {
             ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-            descriptor_count: MAX_SETS_PER_FRAME,
+            descriptor_count: sets,
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: MAX_SETS_PER_FRAME * MAX_SHADERSTAGE_IMAGES as u32,
+            descriptor_count: sets * MAX_SHADERSTAGE_IMAGES as u32,
+        },
+        vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::STORAGE_BUFFER,
+            descriptor_count: sets * QUAD_STORAGE_BINDINGS.len() as u32,
         },
     ];
     unsafe {
         let info = vk::DescriptorPoolCreateInfo::builder()
-            .max_sets(MAX_SETS_PER_FRAME)
+            .max_sets(sets)
             .pool_sizes(&sizes)
-            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
-        device.create_descriptor_pool(&info, None).unwrap()
+            .flags(flags);
+        device
+            .create_descriptor_pool(&info, None)
+            .expect("Failed to create a descriptor pool")
     }
 }
 

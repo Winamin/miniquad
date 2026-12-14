@@ -1425,6 +1425,8 @@ where
         if vulkan {
             let mut d = crate::native_display().lock().unwrap();
             d.rendering_backend = crate::conf::RenderingBackend::Vulkan;
+            d.vulkan_sample_count = conf.sample_count.max(1) as u32;
+            d.vulkan_swap_interval = conf.platform.swap_interval;
             d.vulkan_window = Some(super::vulkan::VulkanWindow::Wayland {
                 display: wdisplay as usize,
                 surface: display.surface as usize,

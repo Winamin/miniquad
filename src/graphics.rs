@@ -7,6 +7,8 @@ use std::{error::Error, fmt::Display};
 //pub use texture::{FilterMode, TextureAccess, TextureFormat, TextureParams, TextureWrap};
 
 mod gl;
+mod quad_stream;
+pub use quad_stream::{QuadStreams, QuadVector};
 
 #[cfg(all(
     feature = "vulkan",
@@ -1289,7 +1291,9 @@ pub trait RenderingBackend {
     /// For depth-only render pass returns empty slice.
     fn render_pass_color_attachments(&self, render_pass: RenderPass) -> &[TextureId];
     /// Single-color MSAA resolve texture, suitable for sampling after the pass ends.
-    fn render_pass_resolve_texture(&self, _render_pass: RenderPass) -> Option<TextureId> { None }
+    fn render_pass_resolve_texture(&self, _render_pass: RenderPass) -> Option<TextureId> {
+        None
+    }
     /// Delete the pass only. Attachment textures remain owned by the caller.
     fn delete_render_pass(&mut self, render_pass: RenderPass);
     fn new_pipeline(
@@ -1377,6 +1381,11 @@ pub trait RenderingBackend {
             bindings.index_buffer,
             &bindings.images,
         );
+    }
+
+    fn try_copy_render_texture_in_frame(&mut self, src: TextureId, dst: TextureId) -> bool {
+        let _ = (src, dst);
+        false
     }
 
     fn apply_uniforms(&mut self, uniforms: UniformsSource) {

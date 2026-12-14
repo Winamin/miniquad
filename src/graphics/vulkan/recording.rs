@@ -1,8 +1,65 @@
 use ash::{vk, Device};
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use smallvec::SmallVec;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc, Arc, Mutex,
+};
 
-use super::{IMAGE_BINDING_BASE, MAX_FRAMES_IN_FLIGHT, UNIFORM_BINDING};
+/// Reuse recording threads only while their primary queue has no work.
+/// A helper checks again between fixed-size CPU chunks and never enters a
+/// command pool. No additional threads or CPU affinity are introduced.
+#[derive(Clone)]
+pub struct IdleRecordingWorkers {
+    pool: Arc<rayon::ThreadPool>,
+    recording: Arc<AtomicUsize>,
+    helpers: Arc<AtomicUsize>,
+}
+
+struct HelperLease<'a>(&'a AtomicUsize);
+impl Drop for HelperLease<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl IdleRecordingWorkers {
+    pub fn assist<R>(
+        &self,
+        limit: usize,
+        work: impl Fn() -> bool + Sync,
+        owner: impl FnOnce() -> R,
+    ) -> R {
+        if limit == 0 || self.recording.load(Ordering::Acquire) != 0 {
+            return owner();
+        }
+        self.pool.in_place_scope(|scope| {
+            let work = &work;
+            for _ in 0..limit {
+                if self
+                    .helpers
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                        (active < self.pool.current_num_threads()).then_some(active + 1)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                let lease = HelperLease(&self.helpers);
+                scope.spawn(move |_| {
+                    let _lease = lease;
+                    while self.recording.load(Ordering::Acquire) == 0 && work() {}
+                });
+            }
+            owner()
+        })
+    }
+}
+
+use super::{
+    create_descriptor_pool, IMAGE_BINDING_BASE, MAX_FRAMES_IN_FLIGHT, QUAD_STORAGE_BINDINGS,
+    UNIFORM_BINDING,
+};
 use crate::graphics::MAX_SHADERSTAGE_IMAGES;
 
 pub(crate) struct RecordedDraw {
@@ -11,62 +68,149 @@ pub(crate) struct RecordedDraw {
     pub descriptor_layout: vk::DescriptorSetLayout,
     pub uniform: Option<vk::DescriptorBufferInfo>,
     pub uniform_offset: Option<u32>,
-    pub images: Vec<vk::DescriptorImageInfo>,
+    pub vertex_storage: [Option<vk::DescriptorBufferInfo>; 4],
+    pub texture_layout: vk::DescriptorSetLayout,
+    pub quad_streams: bool,
+    pub images: SmallVec<[vk::DescriptorImageInfo; MAX_SHADERSTAGE_IMAGES]>,
     pub viewport: vk::Viewport,
     pub scissor: vk::Rect2D,
     pub index_buffer: vk::Buffer,
     pub index_offset: vk::DeviceSize,
     pub index_type: vk::IndexType,
-    pub vertex_buffers: Vec<vk::Buffer>,
-    pub vertex_offsets: Vec<vk::DeviceSize>,
+    pub vertex_buffers: SmallVec<[vk::Buffer; 1]>,
+    pub vertex_offsets: SmallVec<[vk::DeviceSize; 1]>,
     pub first_index: u32,
     pub index_count: u32,
     pub instance_count: u32,
+    pub vertex_offset: i32,
 }
 
+type StorageKey = (vk::Buffer, vk::DeviceSize, vk::DeviceSize);
+type ImageKey = (vk::Sampler, vk::ImageView, vk::ImageLayout);
+
 impl RecordedDraw {
-    pub(super) fn update_descriptors(&self, device: &Device, set: vk::DescriptorSet) {
-        let mut inline = [vk::WriteDescriptorSet::default(); MAX_SHADERSTAGE_IMAGES + 1];
-        let mut overflow = Vec::new();
-        let writes = descriptor_writes(self, set, &mut inline, &mut overflow);
-        unsafe { device.update_descriptor_sets(writes, &[]) };
+    fn storage_keys(&self) -> [Option<StorageKey>; 4] {
+        self.vertex_storage
+            .map(|info| info.map(|info| (info.buffer, info.offset, info.range)))
     }
 
-    pub(super) fn record(
+    pub(super) fn update_descriptors(&self, device: &Device, set: vk::DescriptorSet) {
+        unsafe { device.update_descriptor_sets(&descriptor_writes(self, set), &[]) };
+    }
+
+    fn image_writes(
+        &self,
+        set: vk::DescriptorSet,
+    ) -> impl Iterator<Item = vk::WriteDescriptorSet> + '_ {
+        self.images.iter().enumerate().map(move |(slot, info)| {
+            vk::WriteDescriptorSet::builder()
+                .dst_set(set)
+                .dst_binding(IMAGE_BINDING_BASE + slot as u32)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(std::slice::from_ref(info))
+                .build()
+        })
+    }
+
+    pub(super) fn update_texture_descriptors(&self, device: &Device, set: vk::DescriptorSet) {
+        let writes: SmallVec<[vk::WriteDescriptorSet; MAX_SHADERSTAGE_IMAGES]> =
+            self.image_writes(set).collect();
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    pub(super) fn record_after(
         &self,
         device: &Device,
         command: vk::CommandBuffer,
         set: vk::DescriptorSet,
+        textures: Option<vk::DescriptorSet>,
+        previous: Option<(&Self, vk::DescriptorSet, Option<vk::DescriptorSet>)>,
     ) {
+        let previous = previous.filter(|(draw, _, _)| draw.pipeline == self.pipeline);
+        let previous_draw = previous.map(|(draw, _, _)| draw);
         unsafe {
-            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
-            device.cmd_set_viewport(command, 0, std::slice::from_ref(&self.viewport));
-            device.cmd_set_scissor(command, 0, std::slice::from_ref(&self.scissor));
-            device.cmd_bind_descriptor_sets(
-                command,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline_layout,
-                0,
-                &[set],
-                self.uniform_offset.as_slice(),
-            );
-            device.cmd_bind_index_buffer(
-                command,
-                self.index_buffer,
-                self.index_offset,
-                self.index_type,
-            );
-            device.cmd_bind_vertex_buffers(command, 0, &self.vertex_buffers, &self.vertex_offsets);
+            if previous_draw.is_none() {
+                device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            }
+            if previous_draw.map_or(true, |draw| {
+                viewport_bits(draw.viewport) != viewport_bits(self.viewport)
+            }) {
+                device.cmd_set_viewport(command, 0, std::slice::from_ref(&self.viewport));
+            }
+            if previous_draw.map_or(true, |draw| draw.scissor != self.scissor) {
+                device.cmd_set_scissor(command, 0, std::slice::from_ref(&self.scissor));
+            }
+            if previous.map_or(true, |(draw, old_set, _)| {
+                old_set != set || draw.uniform_offset != self.uniform_offset
+            }) {
+                device.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline_layout,
+                    0,
+                    &[set],
+                    self.uniform_offset.as_slice(),
+                );
+            }
+            if let Some(textures) = textures {
+                if previous.map_or(true, |(_, _, old)| old != Some(textures)) {
+                    device.cmd_bind_descriptor_sets(
+                        command,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline_layout,
+                        1,
+                        &[textures],
+                        &[],
+                    );
+                }
+            }
+            if previous_draw.map_or(true, |draw| {
+                draw.index_offset != self.index_offset
+                    || draw.index_buffer != self.index_buffer
+                    || draw.index_type != self.index_type
+            }) {
+                device.cmd_bind_index_buffer(
+                    command,
+                    self.index_buffer,
+                    self.index_offset,
+                    self.index_type,
+                );
+            }
+            if !self.vertex_buffers.is_empty()
+                && previous_draw.map_or(true, |draw| {
+                    draw.vertex_offsets != self.vertex_offsets
+                        || draw.vertex_buffers != self.vertex_buffers
+                })
+            {
+                device.cmd_bind_vertex_buffers(
+                    command,
+                    0,
+                    &self.vertex_buffers,
+                    &self.vertex_offsets,
+                );
+            }
             device.cmd_draw_indexed(
                 command,
                 self.index_count,
                 self.instance_count,
                 self.first_index,
-                0,
+                self.vertex_offset,
                 0,
             );
         }
     }
+}
+
+fn viewport_bits(viewport: vk::Viewport) -> [u32; 6] {
+    [
+        viewport.x,
+        viewport.y,
+        viewport.width,
+        viewport.height,
+        viewport.min_depth,
+        viewport.max_depth,
+    ]
+    .map(f32::to_bits)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,7 +233,7 @@ enum PrimaryCommand {
         area: vk::Rect2D,
         color: Vec<vk::RenderingAttachmentInfo>,
         depth: Option<vk::RenderingAttachmentInfo>,
-        contents: RenderingContents,
+        contents: Option<RenderingContents>,
     },
     End,
     Barrier {
@@ -101,102 +245,136 @@ enum PrimaryCommand {
 }
 
 struct RecordedBatch {
+    data: Option<BatchData>,
+    contents: RenderingContents,
+}
+
+#[derive(Default)]
+struct BatchData {
     draws: Vec<RecordedDraw>,
     commands: Vec<vk::CommandBuffer>,
-    contents: RenderingContents,
     color: Vec<vk::Format>,
     depth: Option<vk::Format>,
     samples: u32,
 }
 
-#[derive(Clone, Copy, Default, Debug)]
-pub struct CommandRecordingStats {
-    pub draw_calls: u64,
-    pub batches: u64,
-    pub command_buffers: u64,
-    pub thread_mask: u64,
-    pub threads: usize,
-    pub worker_draw_calls: u64,
-    pub inline_draw_calls: u64,
-    pub descriptor_updates: u64,
-    pub descriptor_cache_hits: u64,
-}
+type RecordingWave = Vec<(usize, BatchData)>;
+type RecordingResult = std::thread::Result<RecordingWave>;
 
 // A descriptor set is immutable after its first update. Uniform contents may
 // vary through dynamic offsets without allocating or updating the set again.
 #[derive(Default)]
-struct DescriptorCache {
-    set: vk::DescriptorSet,
+pub(super) struct DescriptorCache {
+    pub(super) set: vk::DescriptorSet,
     layout: vk::DescriptorSetLayout,
     uniform: Option<(vk::Buffer, vk::DeviceSize, vk::DeviceSize)>,
-    images: Vec<(vk::Sampler, vk::ImageView, vk::ImageLayout)>,
+    storage: [Option<StorageKey>; 4],
+    images: Vec<ImageKey>,
+}
+
+pub(super) struct TextureDescriptors {
+    pub(super) set: vk::DescriptorSet,
+    layout: vk::DescriptorSetLayout,
+    images: SmallVec<[ImageKey; MAX_SHADERSTAGE_IMAGES]>,
+}
+
+impl TextureDescriptors {
+    pub(super) fn new(draw: &RecordedDraw, set: vk::DescriptorSet) -> Self {
+        Self {
+            set,
+            layout: draw.texture_layout,
+            images: draw
+                .images
+                .iter()
+                .map(|i| (i.sampler, i.image_view, i.image_layout))
+                .collect(),
+        }
+    }
+
+    pub(super) fn matches(&self, draw: &RecordedDraw) -> bool {
+        self.layout == draw.texture_layout
+            && self.images.iter().copied().eq(draw
+                .images
+                .iter()
+                .map(|i| (i.sampler, i.image_view, i.image_layout)))
+    }
 }
 
 impl DescriptorCache {
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.set = vk::DescriptorSet::null();
     }
 
-    fn matches(&self, draw: &RecordedDraw) -> bool {
+    pub(super) fn matches(&self, draw: &RecordedDraw) -> bool {
         self.set != vk::DescriptorSet::null()
             && self.layout == draw.descriptor_layout
             && self.uniform
                 == draw
                     .uniform
                     .map(|info| (info.buffer, info.offset, info.range))
-            && self.images.iter().copied().eq(draw
-                .images
-                .iter()
-                .map(|info| (info.sampler, info.image_view, info.image_layout)))
+            && self.storage == draw.storage_keys()
+            && (draw.quad_streams
+                || self.images.iter().copied().eq(draw
+                    .images
+                    .iter()
+                    .map(|info| (info.sampler, info.image_view, info.image_layout))))
     }
 
-    fn remember(&mut self, draw: &RecordedDraw, set: vk::DescriptorSet) {
+    pub(super) fn remember(&mut self, draw: &RecordedDraw, set: vk::DescriptorSet) {
         self.set = set;
         self.layout = draw.descriptor_layout;
         self.uniform = draw
             .uniform
             .map(|info| (info.buffer, info.offset, info.range));
+        self.storage = draw.storage_keys();
         self.images.clear();
-        self.images.extend(
-            draw.images
-                .iter()
-                .map(|info| (info.sampler, info.image_view, info.image_layout)),
-        );
+        if !draw.quad_streams {
+            self.images.extend(
+                draw.images
+                    .iter()
+                    .map(|info| (info.sampler, info.image_view, info.image_layout)),
+            );
+        }
     }
 }
 
-fn descriptor_writes<'a>(
-    draw: &'a RecordedDraw,
+fn descriptor_writes(
+    draw: &RecordedDraw,
     set: vk::DescriptorSet,
-    inline: &'a mut [vk::WriteDescriptorSet],
-    overflow: &'a mut Vec<vk::WriteDescriptorSet>,
-) -> &'a [vk::WriteDescriptorSet] {
-    let count = draw.images.len() + usize::from(draw.uniform.is_some());
-    // The inline capacity covers common shaders, not a Vulkan sampler limit.
-    let writes = if count <= inline.len() {
-        &mut inline[..count]
-    } else {
-        overflow.resize(count, vk::WriteDescriptorSet::default());
-        overflow.as_mut_slice()
-    };
-    let mut index = 0;
+) -> SmallVec<[vk::WriteDescriptorSet; MAX_SHADERSTAGE_IMAGES + 5]> {
+    let mut writes = SmallVec::new();
     if let Some(info) = &draw.uniform {
-        writes[index] = vk::WriteDescriptorSet::builder()
-            .dst_set(set)
-            .dst_binding(UNIFORM_BINDING)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-            .buffer_info(std::slice::from_ref(info))
-            .build();
-        index += 1;
+        writes.push(
+            vk::WriteDescriptorSet::builder()
+                .dst_set(set)
+                .dst_binding(UNIFORM_BINDING)
+                .descriptor_type(if draw.quad_streams {
+                    vk::DescriptorType::UNIFORM_BUFFER
+                } else {
+                    vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+                })
+                .buffer_info(std::slice::from_ref(info))
+                .build(),
+        );
     }
-    for (slot, info) in draw.images.iter().enumerate() {
-        writes[index] = vk::WriteDescriptorSet::builder()
-            .dst_set(set)
-            .dst_binding(IMAGE_BINDING_BASE + slot as u32)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(std::slice::from_ref(info))
-            .build();
-        index += 1;
+    for (binding, storage) in QUAD_STORAGE_BINDINGS
+        .iter()
+        .copied()
+        .zip(&draw.vertex_storage)
+    {
+        if let Some(info) = storage {
+            writes.push(
+                vk::WriteDescriptorSet::builder()
+                    .dst_set(set)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(info))
+                    .build(),
+            );
+        }
+    }
+    if !draw.quad_streams {
+        writes.extend(draw.image_writes(set));
     }
     writes
 }
@@ -208,14 +386,12 @@ struct RecordingFrame {
     descriptor_pools: Vec<vk::DescriptorPool>,
     descriptor_pool: usize,
     descriptors_used: bool,
-    cache_descriptors: bool,
     descriptor_cache: DescriptorCache,
-    descriptor_updates: u64,
-    descriptor_cache_hits: u64,
+    texture_cache: Vec<TextureDescriptors>,
 }
 
 impl RecordingFrame {
-    fn new(device: &Device, family: u32, cache_descriptors: bool) -> Self {
+    fn new(device: &Device, family: u32) -> Self {
         let command_pool = unsafe {
             device
                 .create_command_pool(
@@ -233,10 +409,8 @@ impl RecordingFrame {
             descriptor_pools: Vec::new(),
             descriptor_pool: 0,
             descriptors_used: false,
-            cache_descriptors,
             descriptor_cache: DescriptorCache::default(),
-            descriptor_updates: 0,
-            descriptor_cache_hits: 0,
+            texture_cache: Vec::new(),
         }
     }
 
@@ -262,6 +436,7 @@ impl RecordingFrame {
         self.descriptor_pool = 0;
         self.descriptors_used = false;
         self.descriptor_cache.invalidate();
+        self.texture_cache.clear();
     }
 
     fn command_buffer(&mut self, device: &Device) -> vk::CommandBuffer {
@@ -289,25 +464,11 @@ impl RecordingFrame {
     ) -> vk::DescriptorSet {
         loop {
             if self.descriptor_pool == self.descriptor_pools.len() {
-                const SETS: u32 = 512; // The pool notes(max)
-                let sizes = [
-                    vk::DescriptorPoolSize {
-                        ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-                        descriptor_count: SETS,
-                    },
-                    vk::DescriptorPoolSize {
-                        ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                        descriptor_count: SETS * MAX_SHADERSTAGE_IMAGES as u32,
-                    },
-                ];
-                let info = vk::DescriptorPoolCreateInfo::builder()
-                    .max_sets(SETS)
-                    .pool_sizes(&sizes);
-                self.descriptor_pools.push(unsafe {
-                    device
-                        .create_descriptor_pool(&info, None)
-                        .expect("Failed to create a recording descriptor pool")
-                });
+                self.descriptor_pools.push(create_descriptor_pool(
+                    device,
+                    512,
+                    vk::DescriptorPoolCreateFlags::empty(),
+                ));
             }
             let info = vk::DescriptorSetAllocateInfo::builder()
                 .descriptor_pool(self.descriptor_pools[self.descriptor_pool])
@@ -367,24 +528,41 @@ impl RecordingFrame {
         command_buffer: vk::CommandBuffer,
         draws: &[RecordedDraw],
     ) {
+        // A batch can start a new command buffer or follow secondary commands in the primary.
+        let mut previous = None;
         for draw in draws {
             let set = self.descriptors(device, draw);
-            draw.record(device, command_buffer, set);
+            let textures = self.texture_descriptors(device, draw);
+            draw.record_after(device, command_buffer, set, textures, previous);
+            previous = Some((draw, set, textures));
         }
     }
 
     fn descriptors(&mut self, device: &Device, draw: &RecordedDraw) -> vk::DescriptorSet {
-        if self.cache_descriptors && self.descriptor_cache.matches(draw) {
-            self.descriptor_cache_hits += 1;
+        if self.descriptor_cache.matches(draw) {
             return self.descriptor_cache.set;
         }
         let set = self.descriptor_set(device, draw.descriptor_layout);
         draw.update_descriptors(device, set);
-        self.descriptor_updates += 1;
-        if self.cache_descriptors {
-            self.descriptor_cache.remember(draw, set);
-        }
+        self.descriptor_cache.remember(draw, set);
         set
+    }
+
+    fn texture_descriptors(
+        &mut self,
+        device: &Device,
+        draw: &RecordedDraw,
+    ) -> Option<vk::DescriptorSet> {
+        if !draw.quad_streams {
+            return None;
+        }
+        if let Some(entry) = self.texture_cache.iter().find(|entry| entry.matches(draw)) {
+            return Some(entry.set);
+        }
+        let set = self.descriptor_set(device, draw.texture_layout);
+        draw.update_texture_descriptors(device, set);
+        self.texture_cache.push(TextureDescriptors::new(draw, set));
+        Some(set)
     }
 
     fn destroy(self, device: &Device) {
@@ -397,104 +575,37 @@ impl RecordingFrame {
     }
 }
 
-struct RecordingWorker {
-    frames: Vec<RecordingFrame>,
-    results: Vec<RecordedChunk>,
-    thread: Option<usize>,
-}
-
-struct RecordingJob {
-    batch: usize,
-    chunk: usize,
-    draws: std::ops::Range<usize>,
-}
-
-struct RecordedChunk {
-    batch: usize,
-    chunk: usize,
-    command: vk::CommandBuffer,
-    draws: usize,
-}
-
-impl RecordingWorker {
-    fn record_job(
-        &mut self,
-        device: &Device,
-        slot: usize,
-        job: &RecordingJob,
-        batches: &[RecordedBatch],
-    ) {
-        #[cfg(feature = "tracy")]
-        let _span =
-            crate::tracy::span_with_callstack(crate::tracy::span_location!("Vulkan::record_job"));
-        let batch = &batches[job.batch];
-        let draws = &batch.draws[job.draws.clone()];
-        let command =
-            self.frames[slot].record(device, draws, &batch.color, batch.depth, batch.samples);
-        self.results.push(RecordedChunk {
-            batch: job.batch,
-            chunk: job.chunk,
-            command,
-            draws: draws.len(),
-        });
-    }
-}
-
 pub(crate) struct CommandRecorder {
-    pool: Option<rayon::ThreadPool>,
+    pool: Option<Arc<rayon::ThreadPool>>,
+    active_recording: Arc<AtomicUsize>,
+    active_helpers: Arc<AtomicUsize>,
     #[cfg(feature = "tracy")]
     tracy_registered: bool,
-    workers: Vec<RecordingWorker>,
+    workers: Arc<Vec<Mutex<Vec<RecordingFrame>>>>,
     pub draws: Vec<RecordedDraw>,
     batches: Vec<RecordedBatch>,
-    jobs: Vec<RecordingJob>,
     batch_count: usize,
+    prepared_batches: usize,
+    draw_count: usize,
+    queued_draws: usize,
+    spare: Vec<RecordingWave>,
+    pending: usize,
+    completed: mpsc::Receiver<RecordingResult>,
+    sender: mpsc::Sender<RecordingResult>,
     primary: Vec<PrimaryCommand>,
+    planned_commands: usize,
     rendering_contents: Option<RenderingContents>,
-    stats: CommandRecordingStats,
 }
 
 fn recording_chunk_size(draws: usize, workers: usize) -> usize {
     draws.div_ceil(workers * 4).max(16)
 }
 
-// A rendering scope can span several macroquad flushes. Its contents mode is
-// fixed by vkCmdBeginRendering, even when a later flush has a different size.
-fn plan_rendering_contents(
-    commands: &mut [PrimaryCommand],
-    batches: &mut [RecordedBatch],
-    preferred: RenderingContents,
-    mut active: Option<RenderingContents>,
-) -> Option<RenderingContents> {
-    for command in commands {
-        match command {
-            PrimaryCommand::Begin { contents, .. } => {
-                *contents = preferred;
-                active = Some(preferred);
-            }
-            PrimaryCommand::End => active = None,
-            PrimaryCommand::Draw(id) => {
-                batches[*id].contents = active.expect("Drawing outside a rendering scope");
-            }
-            PrimaryCommand::Barrier { .. } => {}
-        }
-    }
-    active
-}
-
 impl CommandRecorder {
-    pub fn new(device: &Device, family: u32) -> Self {
-        let threads = std::env::var("PRPR_VULKAN_THREADS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map_or(1, |value| value.get())
-                    .min(8)
-            });
+    pub fn new(device: &Device, family: u32, available_threads: usize) -> Self {
+        let threads = available_threads;
         let pool = if threads > 1 {
-            Some(
+            Some(Arc::new(
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .thread_name(|id| format!("vulkan-record-{id}"))
@@ -506,35 +617,40 @@ impl CommandRecorder {
                     })
                     .build()
                     .expect("Failed to create the Vulkan recording pool"),
-            )
+            ))
         } else {
             None
         };
-        let cache_descriptors = super::env_enabled("PRPR_VULKAN_DESCRIPTOR_CACHE");
         let workers = (0..if pool.is_some() { threads } else { 0 })
-            .map(|_| RecordingWorker {
-                frames: (0..MAX_FRAMES_IN_FLIGHT)
-                    .map(|_| RecordingFrame::new(device, family, cache_descriptors))
-                    .collect(),
-                results: Vec::new(),
-                thread: None,
+            .map(|_| {
+                Mutex::new(
+                    (0..MAX_FRAMES_IN_FLIGHT)
+                        .map(|_| RecordingFrame::new(device, family))
+                        .collect(),
+                )
             })
             .collect();
+        let (sender, completed) = mpsc::channel();
         Self {
             pool,
+            active_recording: Arc::new(AtomicUsize::new(0)),
+            active_helpers: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "tracy")]
             tracy_registered: false,
-            workers,
+            workers: Arc::new(workers),
             draws: Vec::new(),
             batches: Vec::new(),
-            jobs: Vec::new(),
             batch_count: 0,
+            prepared_batches: 0,
+            draw_count: 0,
+            queued_draws: 0,
+            spare: Vec::new(),
+            pending: 0,
+            completed,
+            sender,
             primary: Vec::new(),
+            planned_commands: 0,
             rendering_contents: None,
-            stats: CommandRecordingStats {
-                threads,
-                ..Default::default()
-            },
         }
     }
 
@@ -542,32 +658,32 @@ impl CommandRecorder {
         self.pool.is_some()
     }
 
-    pub fn stats(&self) -> CommandRecordingStats {
-        let mut stats = self.stats;
-        for frame in self.workers.iter().flat_map(|worker| &worker.frames) {
-            stats.descriptor_updates += frame.descriptor_updates;
-            stats.descriptor_cache_hits += frame.descriptor_cache_hits;
-        }
-        stats
+    pub fn idle_workers(&self) -> Option<IdleRecordingWorkers> {
+        Some(IdleRecordingWorkers {
+            pool: Arc::clone(self.pool.as_ref()?),
+            recording: Arc::clone(&self.active_recording),
+            helpers: Arc::clone(&self.active_helpers),
+        })
     }
 
     pub fn reset(&mut self, device: &Device, slot: usize) {
-        for worker in &mut self.workers {
-            worker.frames[slot].reset(device);
+        self.finish_pending();
+        for worker in self.workers.iter() {
+            worker.lock().unwrap()[slot].reset(device);
         }
     }
 
     pub fn begin(
         &mut self,
         area: vk::Rect2D,
-        color: &[vk::RenderingAttachmentInfo],
+        color: Vec<vk::RenderingAttachmentInfo>,
         depth: Option<vk::RenderingAttachmentInfo>,
     ) {
         self.primary.push(PrimaryCommand::Begin {
             area,
-            color: color.to_vec(),
+            color,
             depth,
-            contents: RenderingContents::Inline,
+            contents: None,
         });
     }
 
@@ -585,29 +701,152 @@ impl CommandRecorder {
             .push(PrimaryCommand::Barrier { src, dst, image });
     }
 
-    pub fn batch(&mut self, color: &[vk::Format], depth: Option<vk::Format>, samples: u32) {
+    pub fn batch(
+        &mut self,
+        device: &Device,
+        slot: usize,
+        color: &[vk::Format],
+        depth: Option<vk::Format>,
+        samples: u32,
+    ) {
         if self.draws.is_empty() {
             return;
         }
         if self.batch_count == self.batches.len() {
             self.batches.push(RecordedBatch {
-                draws: Vec::new(),
-                commands: Vec::new(),
+                data: Some(BatchData::default()),
                 contents: RenderingContents::Inline,
-                color: color.to_vec(),
-                depth,
-                samples,
             });
         }
-        let batch = &mut self.batches[self.batch_count];
+        let batch = self.batches[self.batch_count].data.as_mut().unwrap();
         std::mem::swap(&mut batch.draws, &mut self.draws);
         batch.commands.clear();
         batch.color.clear();
         batch.color.extend_from_slice(color);
         batch.depth = depth;
         batch.samples = samples;
+        self.draw_count += batch.draws.len();
+        self.queued_draws += batch.draws.len();
         self.primary.push(PrimaryCommand::Draw(self.batch_count));
         self.batch_count += 1;
+        if self.queued_draws > 16 {
+            self.plan_rendering_contents(RenderingContents::Secondary);
+            self.start_recording(device, slot);
+        }
+    }
+
+    // Resolve each command once. A scope can span flushes, but the mode chosen
+    // by its first plan remains fixed until vkCmdEndRendering.
+    fn plan_rendering_contents(&mut self, preferred: RenderingContents) {
+        for command in &mut self.primary[self.planned_commands..] {
+            match command {
+                PrimaryCommand::Begin { contents, .. } => {
+                    *contents = Some(preferred);
+                    self.rendering_contents = Some(preferred);
+                }
+                PrimaryCommand::End => self.rendering_contents = None,
+                PrimaryCommand::Draw(id) => {
+                    self.batches[*id].contents = self
+                        .rendering_contents
+                        .expect("Drawing outside a rendering scope");
+                }
+                PrimaryCommand::Barrier { .. } => {}
+            }
+        }
+        self.planned_commands = self.primary.len();
+    }
+
+    fn start_recording(&mut self, device: &Device, slot: usize) {
+        let mut wave = self.spare.pop().unwrap_or_default();
+        let mut draws = 0;
+        for id in self.prepared_batches..self.batch_count {
+            let batch = &mut self.batches[id];
+            if batch.contents != RenderingContents::Secondary {
+                continue;
+            }
+            let data = batch.data.take().unwrap();
+            draws += data.draws.len();
+            wave.push((id, data));
+        }
+        self.prepared_batches = self.batch_count;
+        self.queued_draws = 0;
+        if wave.is_empty() {
+            self.spare.push(wave);
+            return;
+        }
+        if draws <= 16 {
+            // A small tail costs less to record directly than to wake a worker.
+            // Earlier, larger waves continue recording concurrently.
+            self.active_recording.fetch_add(1, Ordering::AcqRel);
+            let _recording = HelperLease(&self.active_recording);
+            let mut worker = self.workers[0].lock().unwrap();
+            for (id, mut data) in wave.drain(..) {
+                data.commands.push(worker[slot].record(
+                    device,
+                    &data.draws,
+                    &data.color,
+                    data.depth,
+                    data.samples,
+                ));
+                self.batches[id].data = Some(data);
+            }
+            self.spare.push(wave);
+            return;
+        }
+        let workers = Arc::clone(&self.workers);
+        let device = device.clone();
+        let sender = self.sender.clone();
+        let recording = Arc::clone(&self.active_recording);
+        recording.fetch_add(1, Ordering::AcqRel);
+        self.pending += 1;
+        // The job owns all draw metadata until completion. Each pool thread
+        // exclusively records into its own command/descriptor pools.
+        self.pool.as_ref().unwrap().spawn(move || {
+            let _recording = HelperLease(&recording);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wave.par_iter_mut().for_each(|(_, data)| {
+                    let size = recording_chunk_size(data.draws.len(), workers.len());
+                    data.commands
+                        .resize(data.draws.len().div_ceil(size), vk::CommandBuffer::null());
+                    let BatchData {
+                        draws,
+                        commands,
+                        color,
+                        depth,
+                        samples,
+                    } = data;
+                    draws
+                        .par_chunks(size)
+                        .zip(commands.par_iter_mut())
+                        .for_each(|(draws, command)| {
+                            let id = rayon::current_thread_index().unwrap();
+                            let mut worker = workers[id].lock().unwrap();
+                            *command = worker[slot].record(&device, draws, color, *depth, *samples);
+                        });
+                });
+            }));
+            // Always return a completion, including a worker panic.
+            let _ = sender.send(result.map(|()| wave));
+        });
+    }
+
+    fn finish_pending(&mut self) {
+        while self.pending != 0 {
+            self.pending -= 1;
+            match self
+                .completed
+                .recv()
+                .expect("Vulkan recording worker disconnected")
+            {
+                Ok(mut wave) => {
+                    for (id, data) in wave.drain(..) {
+                        self.batches[id].data = Some(data);
+                    }
+                    self.spare.push(wave);
+                }
+                Err(error) => std::panic::resume_unwind(error),
+            }
+        }
     }
 
     pub fn execute(&mut self, device: &Device, primary: vk::CommandBuffer, slot: usize) {
@@ -634,84 +873,14 @@ impl CommandRecorder {
         if self.primary.is_empty() {
             return;
         }
-        let job_count: usize = self.batches[..self.batch_count]
-            .iter()
-            .map(|batch| {
-                batch
-                    .draws
-                    .len()
-                    .div_ceil(recording_chunk_size(batch.draws.len(), self.workers.len()))
-            })
-            .sum();
-        let preferred = if job_count <= 1 {
+        let preferred = if self.draw_count <= 16 {
             RenderingContents::Inline
         } else {
             RenderingContents::Secondary
         };
-        self.rendering_contents = plan_rendering_contents(
-            &mut self.primary,
-            &mut self.batches[..self.batch_count],
-            preferred,
-            self.rendering_contents,
-        );
-        self.jobs.clear();
-        for (id, batch) in self.batches[..self.batch_count].iter_mut().enumerate() {
-            if batch.contents == RenderingContents::Inline {
-                continue;
-            }
-            let size = recording_chunk_size(batch.draws.len(), self.workers.len());
-            batch
-                .commands
-                .resize(batch.draws.len().div_ceil(size), vk::CommandBuffer::null());
-            for (chunk, start) in (0..batch.draws.len()).step_by(size).enumerate() {
-                self.jobs.push(RecordingJob {
-                    batch: id,
-                    chunk,
-                    draws: start..(start + size).min(batch.draws.len()),
-                });
-            }
-        }
-        if !self.jobs.is_empty() {
-            let jobs = &self.jobs;
-            let batches = &self.batches[..self.batch_count];
-            let count = self.workers.len().min(jobs.len());
-            let workers = &mut self.workers[..count];
-            for worker in &mut *workers {
-                worker.results.clear();
-                worker.thread = None;
-            }
-            if count == 1 {
-                for job in jobs {
-                    workers[0].record_job(device, slot, job, batches);
-                }
-            } else {
-                let next = AtomicUsize::new(0);
-                self.pool.as_ref().unwrap().install(|| {
-                    workers.par_iter_mut().with_max_len(1).for_each(|worker| {
-                        worker.thread = rayon::current_thread_index();
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(job) = jobs.get(index) else {
-                                break;
-                            };
-                            worker.record_job(device, slot, job, batches);
-                        }
-                    })
-                });
-            }
-            // Jobs finish in any order. Each result owns one preassigned slot,
-            // so submitting a batch in draw order needs no sorting or locking.
-            for worker in workers {
-                for result in &worker.results {
-                    self.batches[result.batch].commands[result.chunk] = result.command;
-                    self.stats.command_buffers += 1;
-                    if let Some(thread) = worker.thread {
-                        self.stats.thread_mask |= 1u64 << thread.min(63);
-                        self.stats.worker_draw_calls += result.draws as u64;
-                    }
-                }
-            }
-        }
+        self.plan_rendering_contents(preferred);
+        self.start_recording(device, slot);
+        self.finish_pending();
         for command in self.primary.drain(..) {
             unsafe {
                 match command {
@@ -722,7 +891,7 @@ impl CommandRecorder {
                         contents,
                     } => {
                         let info = vk::RenderingInfo::builder()
-                            .flags(contents.flags())
+                            .flags(contents.unwrap().flags())
                             .render_area(area)
                             .layer_count(1)
                             .color_attachments(&color);
@@ -745,17 +914,19 @@ impl CommandRecorder {
                     ),
                     PrimaryCommand::Draw(id) => {
                         let batch = &self.batches[id];
+                        let data = batch.data.as_ref().unwrap();
                         match batch.contents {
                             RenderingContents::Inline => {
-                                self.workers[0].frames[slot].record_draws(
+                                self.active_recording.fetch_add(1, Ordering::AcqRel);
+                                let _recording = HelperLease(&self.active_recording);
+                                self.workers[0].lock().unwrap()[slot].record_draws(
                                     device,
                                     primary,
-                                    &batch.draws,
+                                    &data.draws,
                                 );
-                                self.stats.inline_draw_calls += batch.draws.len() as u64;
                             }
                             RenderingContents::Secondary => {
-                                device.cmd_execute_commands(primary, &batch.commands)
+                                device.cmd_execute_commands(primary, &data.commands)
                             }
                         }
                     }
@@ -763,24 +934,26 @@ impl CommandRecorder {
             }
         }
         for batch in &mut self.batches[..self.batch_count] {
-            self.stats.draw_calls += batch.draws.len() as u64;
-            self.stats.batches += 1;
-            batch.draws.clear();
+            batch.data.as_mut().unwrap().draws.clear();
         }
         self.batch_count = 0;
+        self.prepared_batches = 0;
+        self.planned_commands = 0;
+        self.draw_count = 0;
     }
 
     pub fn destroy(&mut self, device: &Device) {
-        for worker in self.workers.drain(..) {
-            for frame in worker.frames {
+        self.finish_pending();
+        for worker in self.workers.iter() {
+            for frame in worker.lock().unwrap().drain(..) {
                 frame.destroy(device);
             }
         }
         self.pool.take();
         self.draws.clear();
         self.batches.clear();
-        self.jobs.clear();
         self.batch_count = 0;
+        self.draw_count = 0;
         self.primary.clear();
         self.rendering_contents = None;
     }

@@ -10,19 +10,23 @@ use crate::graphics::*;
 use super::backend::{IndexType, Texture};
 use super::cstr;
 use super::{
-    find_memory_type_index, VulkanContext, DEPTH_FORMAT, IMAGE_BINDING_BASE, UNIFORM_BINDING,
+    find_memory_type_index, VulkanContext, DEPTH_FORMAT, IMAGE_BINDING_BASE, QUAD_STORAGE_BINDINGS,
+    STREAM_BUFFER_USAGE, UNIFORM_BINDING,
 };
 
 pub struct ShaderModule {
     pub vertex: vk::ShaderModule,
     pub fragment: vk::ShaderModule,
     pub descriptor_set_layout: vk::DescriptorSetLayout,
+    pub texture_set_layout: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
     pub uniforms_size: vk::DeviceSize,
     /// `(tight offset, std140 offset, element size, std140 stride, element count)`
     /// per uniform in `ShaderMeta` declaration order.
     pub uniform_offsets: Vec<(u32, u32, u32, u32, u32)>,
     pub images: Vec<String>,
+    pub(super) vertex_storage_count: usize,
+    pub(super) quad_streams: bool,
     pub float_vertex_locations: BTreeSet<u32>,
 }
 
@@ -331,8 +335,49 @@ impl VulkanContext {
         fragment_source: &str,
         meta: ShaderMeta,
     ) -> Result<ShaderId, ShaderError> {
-        let (vertex, fragment, arrays) =
-            super::shader::compile_glsl_with_layout(vertex_source, fragment_source, &meta)?;
+        self.new_shader_with_layout(vertex_source, fragment_source, meta, 0)
+    }
+
+    /// Compile a shader whose vertex stage reads a storage block at set 0,
+    /// binding [`super::VERTEX_STORAGE_BINDING`].
+    pub fn new_shader_with_vertex_storage(
+        &mut self,
+        vertex_source: &str,
+        fragment_source: &str,
+        meta: ShaderMeta,
+    ) -> Result<ShaderId, ShaderError> {
+        self.new_shader_with_layout(vertex_source, fragment_source, meta, 1)
+    }
+
+    /// Compile a four-stream quad shader. Set 0 holds immutable frame constants
+    /// and streams, and set 1 holds the per-quad texture table.
+    pub fn new_shader_with_quad_streams(
+        &mut self,
+        vertex_source: &str,
+        fragment_source: &str,
+        meta: ShaderMeta,
+    ) -> Result<ShaderId, ShaderError> {
+        self.new_shader_with_layout(vertex_source, fragment_source, meta, 4)
+    }
+
+    fn new_shader_with_layout(
+        &mut self,
+        vertex_source: &str,
+        fragment_source: &str,
+        meta: ShaderMeta,
+        vertex_storage_count: usize,
+    ) -> Result<ShaderId, ShaderError> {
+        if vertex_storage_count != 0 && meta.images.len() > MAX_SHADERSTAGE_IMAGES {
+            return Err(ShaderError::LinkError(
+                "Too many textures for a vertex storage shader".into(),
+            ));
+        }
+        let quad_streams = vertex_storage_count == 4;
+        let (vertex, fragment, arrays) = if quad_streams {
+            super::shader::compile_quad_glsl_with_layout(vertex_source, fragment_source, &meta)?
+        } else {
+            super::shader::compile_glsl_with_layout(vertex_source, fragment_source, &meta)?
+        };
         let (uniform_offsets, uniforms_size) = std140_layout_with_arrays(&meta.uniforms, &arrays);
         let float_vertex_locations = vertex_float_locations(&vertex);
 
@@ -376,19 +421,39 @@ impl VulkanContext {
                 bindings.push(
                     vk::DescriptorSetLayoutBinding::builder()
                         .binding(UNIFORM_BINDING)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                        .descriptor_type(if quad_streams {
+                            vk::DescriptorType::UNIFORM_BUFFER
+                        } else {
+                            vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+                        })
                         .descriptor_count(1)
                         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
                         .build(),
                 );
             }
+            let mut texture_bindings = Vec::new();
             for slot in 0..meta.images.len() {
-                bindings.push(
+                let target = if quad_streams {
+                    &mut texture_bindings
+                } else {
+                    &mut bindings
+                };
+                target.push(
                     vk::DescriptorSetLayoutBinding::builder()
                         .binding(IMAGE_BINDING_BASE + slot as u32)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .descriptor_count(1)
                         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+                        .build(),
+                );
+            }
+            for &binding in &QUAD_STORAGE_BINDINGS[..vertex_storage_count] {
+                bindings.push(
+                    vk::DescriptorSetLayoutBinding::builder()
+                        .binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::VERTEX)
                         .build(),
                 );
             }
@@ -408,16 +473,42 @@ impl VulkanContext {
                     ))
                 })?;
 
+            let texture_set_layout = if quad_streams {
+                match self.device.create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::builder().bindings(&texture_bindings),
+                    None,
+                ) {
+                    Ok(layout) => layout,
+                    Err(error) => {
+                        self.device
+                            .destroy_descriptor_set_layout(descriptor_set_layout, None);
+                        self.device.destroy_shader_module(vertex, None);
+                        self.device.destroy_shader_module(fragment, None);
+                        return Err(ShaderError::LinkError(format!(
+                            "Failed to create quad texture layout: {error:?}"
+                        )));
+                    }
+                }
+            } else {
+                vk::DescriptorSetLayout::null()
+            };
+            let mut layouts = vec![descriptor_set_layout];
+            if quad_streams {
+                layouts.push(texture_set_layout);
+            }
             let pipeline_layout = self
                 .device
                 .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::builder()
-                        .set_layouts(std::slice::from_ref(&descriptor_set_layout)),
+                    &vk::PipelineLayoutCreateInfo::builder().set_layouts(&layouts),
                     None,
                 )
                 .map_err(|error| {
                     self.device
                         .destroy_descriptor_set_layout(descriptor_set_layout, None);
+                    if texture_set_layout != vk::DescriptorSetLayout::null() {
+                        self.device
+                            .destroy_descriptor_set_layout(texture_set_layout, None);
+                    }
                     self.device.destroy_shader_module(vertex, None);
                     self.device.destroy_shader_module(fragment, None);
                     ShaderError::LinkError(format!(
@@ -430,10 +521,13 @@ impl VulkanContext {
                 vertex,
                 fragment,
                 descriptor_set_layout,
+                texture_set_layout,
                 pipeline_layout,
                 uniforms_size: uniforms_size as vk::DeviceSize,
                 uniform_offsets,
                 images: meta.images,
+                vertex_storage_count,
+                quad_streams,
                 float_vertex_locations,
             };
             let index = if let Some(index) = self.free_shaders.pop() {
@@ -739,8 +833,19 @@ impl VulkanContext {
         size: usize,
         data: Option<*const u8>,
     ) -> BufferId {
+        self.new_buffer_with_usage(buffer_type, index_type, size, data, BufferUsage::Dynamic)
+    }
+
+    pub(crate) fn new_buffer_with_usage(
+        &mut self,
+        buffer_type: BufferType,
+        index_type: Option<IndexType>,
+        size: usize,
+        data: Option<*const u8>,
+        usage: BufferUsage,
+    ) -> BufferId {
         unsafe {
-            let usage = match buffer_type {
+            let usage_flags = match buffer_type {
                 BufferType::VertexBuffer => vk::BufferUsageFlags::VERTEX_BUFFER,
                 BufferType::IndexBuffer => vk::BufferUsageFlags::INDEX_BUFFER,
             };
@@ -749,19 +854,34 @@ impl VulkanContext {
             } else {
                 size
             };
-            let (buffer, memory) = self.create_buffer(
-                capacity.max(4) as vk::DeviceSize,
-                usage,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            );
+            let immutable = usage == BufferUsage::Immutable;
+            let (buffer, memory) = if immutable {
+                self.create_buffer(
+                    capacity.max(4) as vk::DeviceSize,
+                    usage_flags | vk::BufferUsageFlags::TRANSFER_DST,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+            } else {
+                self.create_buffer(
+                    capacity.max(4) as vk::DeviceSize,
+                    usage_flags,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+            };
             let mut allocation = ResourceAllocation::buffer(&self.device, buffer, memory);
 
-            if let Some(data) = data {
-                if index_type == Some(IndexType::Byte) {
-                    let wide = widen_indices(data, size);
-                    self.write_buffer(memory, 0, wide.as_ptr(), wide.len());
+            if let Some(data) = data.filter(|_| size != 0) {
+                let widened;
+                let bytes = if index_type == Some(IndexType::Byte) {
+                    widened = widen_indices(data, size);
+                    &widened[..]
                 } else {
-                    self.write_buffer(memory, 0, data, size);
+                    std::slice::from_raw_parts(data, size)
+                };
+                if immutable {
+                    self.upload_immutable_buffer(buffer, usage_flags, bytes);
+                } else {
+                    self.write_buffer(memory, 0, bytes.as_ptr(), bytes.len());
                 }
             }
 
@@ -791,6 +911,53 @@ impl VulkanContext {
 
             BufferId(index)
         }
+    }
+
+    unsafe fn upload_immutable_buffer(
+        &mut self,
+        buffer: vk::Buffer,
+        flags: vk::BufferUsageFlags,
+        data: &[u8],
+    ) {
+        let (staging, staging_memory) = self.create_buffer(
+            data.len() as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        );
+        let allocation = ResourceAllocation::buffer(&self.device, staging, staging_memory);
+        self.write_buffer(staging_memory, 0, data.as_ptr(), data.len());
+        let region = vk::BufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size: data.len() as vk::DeviceSize,
+        };
+        let read = if flags.contains(vk::BufferUsageFlags::INDEX_BUFFER) {
+            vk::AccessFlags::INDEX_READ
+        } else {
+            vk::AccessFlags::VERTEX_ATTRIBUTE_READ
+        };
+        self.submit_immediate(|ctx, cmd| {
+            let barrier = vk::BufferMemoryBarrier::builder()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(read)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(buffer)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)
+                .build();
+            ctx.device.cmd_copy_buffer(cmd, staging, buffer, &[region]);
+            ctx.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::VERTEX_INPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[barrier],
+                &[],
+            );
+        });
+        drop(allocation);
     }
 
     pub(crate) unsafe fn write_buffer(
@@ -837,21 +1004,40 @@ impl VulkanContext {
         data: *const u8,
         size: usize,
     ) -> (vk::Buffer, vk::DeviceSize) {
+        self.append_aligned_stream(data, size, 16)
+    }
+
+    pub(super) fn append_aligned_stream(
+        &mut self,
+        data: *const u8,
+        size: usize,
+        alignment: vk::DeviceSize,
+    ) -> (vk::Buffer, vk::DeviceSize) {
         if size == 0 {
             return (self.stream_arenas[self.current_frame].buffer, 0);
         }
+        let (buffer, offset, mapped) = self.allocate_stream(size as vk::DeviceSize, alignment);
         unsafe {
-            let slot = self.current_frame;
-            let alignment = 16;
-            let offset = (self.stream_arenas[slot].offset + alignment - 1) & !(alignment - 1);
-            if offset + size as vk::DeviceSize > self.stream_arenas[slot].capacity {
-                self.grow_stream_arena(slot, offset + size as vk::DeviceSize);
-            }
-            let arena = &mut self.stream_arenas[slot];
-            ptr::copy_nonoverlapping(data, arena.mapped.add(offset as usize), size);
-            arena.offset = offset + size as vk::DeviceSize;
-            (arena.buffer, offset)
+            ptr::copy_nonoverlapping(data, mapped, size);
         }
+        (buffer, offset)
+    }
+
+    pub(super) fn allocate_stream(
+        &mut self,
+        size: vk::DeviceSize,
+        alignment: vk::DeviceSize,
+    ) -> (vk::Buffer, vk::DeviceSize, *mut u8) {
+        let slot = self.current_frame;
+        let offset = (self.stream_arenas[slot].offset + alignment - 1) & !(alignment - 1);
+        if offset + size > self.stream_arenas[slot].capacity {
+            self.grow_stream_arena(slot, offset + size);
+        }
+        let arena = &mut self.stream_arenas[slot];
+        arena.offset = offset + size;
+        (arena.buffer, offset, unsafe {
+            arena.mapped.add(offset as usize)
+        })
     }
 
     fn grow_stream_arena(&mut self, slot: usize, required: vk::DeviceSize) {
@@ -861,10 +1047,7 @@ impl VulkanContext {
                 capacity *= 2;
             }
             let used = self.stream_arenas[slot].offset;
-            let (buffer, memory, mapped) = self.create_mapped_buffer(
-                capacity,
-                vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER,
-            );
+            let (buffer, memory, mapped) = self.create_mapped_buffer(capacity, STREAM_BUFFER_USAGE);
 
             let arena = &mut self.stream_arenas[slot];
             ptr::copy_nonoverlapping(arena.mapped, mapped, used as usize);
@@ -1664,15 +1847,24 @@ impl VulkanContext {
     /// Colour attachment holding `samples` samples per pixel. It is only
     /// usable through the render pass `new_multisampled_render_pass` makes.
     pub fn new_multisample_texture(&mut self, params: TextureParams, samples: u32) -> usize {
+        let format = vk_texture_format(params.format, TextureAccess::RenderTarget);
+        let sample_count = self.texture_sample_count(params.format, samples);
+        self.new_attachment_texture(params, format, sample_count)
+    }
+
+    fn new_attachment_texture(
+        &mut self,
+        params: TextureParams,
+        format: vk::Format,
+        sample_count: vk::SampleCountFlags,
+    ) -> usize {
         unsafe {
-            let format = vk_texture_format(params.format, TextureAccess::RenderTarget);
             let depth = is_depth_format(format);
             let usage = if depth {
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
             } else {
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
             };
-            let sample_count = self.texture_sample_count(params.format, samples);
             let (image, memory) =
                 self.create_image(params.width, params.height, format, usage, 1, sample_count);
             let mut allocation = ResourceAllocation::new(&self.device, image, memory);
@@ -1707,6 +1899,66 @@ impl VulkanContext {
                 },
             );
             index
+        }
+    }
+
+    pub(super) fn create_default_attachments(&mut self) {
+        let supported = |format, usage| unsafe {
+            self.instance
+                .get_physical_device_image_format_properties(
+                    self.physical_device,
+                    format,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    usage,
+                    vk::ImageCreateFlags::empty(),
+                )
+                .expect("Default framebuffer format does not support attachments")
+                .sample_counts
+        };
+        let limits = unsafe {
+            self.instance
+                .get_physical_device_properties(self.physical_device)
+        }
+        .limits;
+        let samples = vk_sample_count_flags(
+            self.requested_samples,
+            supported(
+                self.surface_format.format,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ) & supported(DEPTH_FORMAT, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+                & limits.framebuffer_color_sample_counts
+                & limits.framebuffer_depth_sample_counts,
+        );
+        self.default_samples = samples.as_raw();
+        let params = TextureParams {
+            width: self.swapchain_extent.width,
+            height: self.swapchain_extent.height,
+            ..Default::default()
+        };
+        let depth_params = TextureParams {
+            format: TextureFormat::Depth,
+            ..params
+        };
+        if self.default_samples > 1 {
+            for _ in 0..super::MAX_FRAMES_IN_FLIGHT {
+                // Resolve attachments must have the swapchain's exact format,
+                // including BGRA surfaces; TextureFormat::RGBA8 is only metadata.
+                let color =
+                    self.new_attachment_texture(params, self.surface_format.format, samples);
+                let depth = self.new_attachment_texture(depth_params, DEPTH_FORMAT, samples);
+                self.default_multisample.push((color, depth));
+            }
+        } else {
+            self.default_depth = Texture {
+                texture: self.new_texture(None, depth_params, TextureAccess::RenderTarget) as u32,
+                width: params.width,
+                height: params.height,
+                format: TextureFormat::Depth,
+                wrap: TextureWrap::Clamp,
+                filter: FilterMode::Linear,
+                mipmap_filter: MipmapFilterMode::None,
+            };
         }
     }
 
@@ -1890,7 +2142,7 @@ fn layout_scope(layout: vk::ImageLayout) -> (vk::PipelineStageFlags, vk::AccessF
         ),
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
         ),
         vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
             vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS

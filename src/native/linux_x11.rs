@@ -829,6 +829,8 @@ where
     ));
     crate::set_display(NativeDisplayData {
         rendering_backend: crate::conf::RenderingBackend::Vulkan,
+        vulkan_sample_count: conf.sample_count.max(1) as u32,
+        vulkan_swap_interval: conf.platform.swap_interval,
         vulkan_window: Some(super::vulkan::VulkanWindow::Xlib {
             display: display.display as usize,
             window: display.window as u64,

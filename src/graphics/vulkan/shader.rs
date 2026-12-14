@@ -375,6 +375,7 @@ fn upgrade(
     meta: &ShaderMeta,
     sampler_aliases: &HashMap<String, String>,
     uniform_arrays: &HashSet<String>,
+    sampler_set: u32,
 ) -> Result<TranslationUnit, ShaderError> {
     split_declarations(&mut unit);
     let mut visitor = Upgrade {
@@ -453,7 +454,7 @@ fn upgrade(
                                         ),
                                     )
                                 })?;
-                            set_layout(qualifier, "set", 0);
+                            set_layout(qualifier, "set", sampler_set);
                             set_layout(
                                 qualifier,
                                 "binding",
@@ -820,7 +821,7 @@ pub fn translate_glsl(
     fragment: &str,
     meta: &ShaderMeta,
 ) -> Result<(String, String), ShaderError> {
-    let (vertex, fragment, _) = translate_with_layout(vertex, fragment, meta)?;
+    let (vertex, fragment, _) = translate_with_layout(vertex, fragment, meta, 0)?;
     Ok((vertex, fragment))
 }
 
@@ -864,6 +865,7 @@ fn translate_with_layout(
     vertex: &str,
     fragment: &str,
     meta: &ShaderMeta,
+    sampler_set: u32,
 ) -> Result<(String, String, HashSet<String>), ShaderError> {
     let mut vertex = parse(vertex, ShaderType::Vertex)?;
     let mut fragment = parse(fragment, ShaderType::Fragment)?;
@@ -875,8 +877,22 @@ fn translate_with_layout(
     uniform_arrays(&vertex, &mut arrays);
     uniform_arrays(&fragment, &mut arrays);
     let aliases = sampler_aliases(&mut vertex, &mut fragment, meta);
-    let mut v = upgrade(vertex, ShaderType::Vertex, meta, &aliases, &arrays)?;
-    let mut f = upgrade(fragment, ShaderType::Fragment, meta, &aliases, &arrays)?;
+    let mut v = upgrade(
+        vertex,
+        ShaderType::Vertex,
+        meta,
+        &aliases,
+        &arrays,
+        sampler_set,
+    )?;
+    let mut f = upgrade(
+        fragment,
+        ShaderType::Fragment,
+        meta,
+        &aliases,
+        &arrays,
+        sampler_set,
+    )?;
     interface_locations(&mut v, &mut f)?;
     remap_vertex_depth(&mut v)?;
     let emit = |unit: &TranslationUnit| {
@@ -902,7 +918,24 @@ pub(super) fn compile_glsl_with_layout(
     fragment: &str,
     meta: &ShaderMeta,
 ) -> Result<(Vec<u32>, Vec<u32>, HashSet<String>), ShaderError> {
-    let (vertex, fragment, arrays) = translate_with_layout(vertex, fragment, meta)?;
+    compile_with_sampler_set(vertex, fragment, meta, 0)
+}
+
+pub(super) fn compile_quad_glsl_with_layout(
+    vertex: &str,
+    fragment: &str,
+    meta: &ShaderMeta,
+) -> Result<(Vec<u32>, Vec<u32>, HashSet<String>), ShaderError> {
+    compile_with_sampler_set(vertex, fragment, meta, 1)
+}
+
+fn compile_with_sampler_set(
+    vertex: &str,
+    fragment: &str,
+    meta: &ShaderMeta,
+    sampler_set: u32,
+) -> Result<(Vec<u32>, Vec<u32>, HashSet<String>), ShaderError> {
+    let (vertex, fragment, arrays) = translate_with_layout(vertex, fragment, meta, sampler_set)?;
     let v = native(&vertex, ShaderType::Vertex, true)?;
     let f = native(&fragment, ShaderType::Fragment, true)?;
     let program = NativeProgram(
