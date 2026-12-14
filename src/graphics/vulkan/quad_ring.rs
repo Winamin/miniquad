@@ -4,7 +4,7 @@ use std::ptr::NonNull;
 
 use super::MAX_FRAMES_IN_FLIGHT;
 
-pub(super) const CAPACITY: vk::DeviceSize = 1 << 30;
+pub(super) const CAPACITY: vk::DeviceSize = 64 * 1024 * 1024;
 pub(super) const STREAM_CAPACITY: vk::DeviceSize = CAPACITY / 4;
 
 /// Four independent device-local SoA buffers sharing one lifetime allocator.
