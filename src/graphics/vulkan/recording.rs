@@ -6,14 +6,12 @@ use std::sync::{
     mpsc, Arc, Mutex,
 };
 
-/// Reuse recording threads only while their primary queue has no work.
-/// A helper checks again between fixed-size CPU chunks and never enters a
+/// Reuse recording threads for helper work according to the caller's helper
+/// budget. Helpers check between fixed-size CPU chunks and never enter a
 /// command pool. No additional threads or CPU affinity are introduced.
 #[derive(Clone)]
 pub struct IdleRecordingWorkers {
     pool: Arc<rayon::ThreadPool>,
-    recording: Arc<AtomicUsize>,
-    helpers: Arc<AtomicUsize>,
 }
 
 struct HelperLease<'a>(&'a AtomicUsize);
@@ -30,25 +28,16 @@ impl IdleRecordingWorkers {
         work: impl Fn() -> bool + Sync,
         owner: impl FnOnce() -> R,
     ) -> R {
-        if limit == 0 || self.recording.load(Ordering::Acquire) != 0 {
+        // The caller owns the helper budget; occupancy of the recording
+        // queue is not a dispatch condition.
+        if limit == 0 {
             return owner();
         }
         self.pool.in_place_scope(|scope| {
             let work = &work;
             for _ in 0..limit {
-                if self
-                    .helpers
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                        (active < self.pool.current_num_threads()).then_some(active + 1)
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                let lease = HelperLease(&self.helpers);
                 scope.spawn(move |_| {
-                    let _lease = lease;
-                    while self.recording.load(Ordering::Acquire) == 0 && work() {}
+                    while work() {}
                 });
             }
             owner()
@@ -578,7 +567,6 @@ impl RecordingFrame {
 pub(crate) struct CommandRecorder {
     pool: Option<Arc<rayon::ThreadPool>>,
     active_recording: Arc<AtomicUsize>,
-    active_helpers: Arc<AtomicUsize>,
     #[cfg(feature = "tracy")]
     tracy_registered: bool,
     workers: Arc<Vec<Mutex<Vec<RecordingFrame>>>>,
@@ -634,7 +622,6 @@ impl CommandRecorder {
         Self {
             pool,
             active_recording: Arc::new(AtomicUsize::new(0)),
-            active_helpers: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "tracy")]
             tracy_registered: false,
             workers: Arc::new(workers),
@@ -661,8 +648,6 @@ impl CommandRecorder {
     pub fn idle_workers(&self) -> Option<IdleRecordingWorkers> {
         Some(IdleRecordingWorkers {
             pool: Arc::clone(self.pool.as_ref()?),
-            recording: Arc::clone(&self.active_recording),
-            helpers: Arc::clone(&self.active_helpers),
         })
     }
 
